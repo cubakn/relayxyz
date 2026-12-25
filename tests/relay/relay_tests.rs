@@ -983,3 +983,25 @@ async fn test_indexed_tag_value_capped() {
         ))
         .await;
 }
+
+#[tokio::test]
+async fn test_req_filter_count_capped() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let req = |n: usize| {
+        let mut msg = vec![json!("REQ"), json!("many")];
+        msg.extend((0..n).map(|_| json!({"kinds": [1]})));
+        serde_json::to_string(&msg).unwrap()
+    };
+
+    let replies = client.send(&req(20)).await;
+    assert!(replies.iter().any(|r| r[0] == "EOSE"), "got: {replies:?}");
+
+    let replies = client.send(&req(21)).await;
+    assert!(
+        replies
+            .iter()
+            .any(|r| r[0] == "CLOSED" && r[2].as_str().unwrap_or("").contains("too many filters")),
+        "got: {replies:?}"
+    );
+}
