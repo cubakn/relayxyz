@@ -11,7 +11,6 @@ const NIP_LABELS: &[(u32, &str)] = &[
     (11, "info"),
     (22, "comment"),
     (25, "react"),
-    (40, "expiry"),
     (42, "auth"),
     (70, "protect"),
 ];

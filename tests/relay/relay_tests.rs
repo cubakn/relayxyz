@@ -1,7 +1,7 @@
 use crate::common::{
     self, TEST_RELAY_URL, keypair_from_hex, sign_auth_event, sign_event, sign_event_at,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 const ALICE_SK: &str = "9a1e56de76e09e3e44e9e98afd6a6ad92f7df08d73c0edf1a0e5b22355870002";
 const BOB_SK: &str = "3c2e0f6d7f4e8a9b1c5d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3b";
@@ -194,6 +194,48 @@ async fn test_protected_event_accepted_with_auth() {
 
     let events = alice.query("prot", json!({"ids": [&event_id]})).await;
     assert_eq!(events.len(), 1);
+}
+
+#[tokio::test]
+async fn test_protected_event_rejected_from_other_author() {
+    let relay = common::TestRelay::start_open().await;
+    let event = sign_event(ALICE_SK, 1, "alice only", vec![vec!["-".into()]]);
+
+    // Authenticated, but as someone else.
+    let mut bob = relay.connect().await;
+    bob.challenge = protected_rejection_challenge(&mut bob, &event).await;
+    bob.authenticate(BOB_SK).await;
+    let ok = bob.publish_ok(&event).await;
+    assert!(
+        !ok.accepted && ok.message.starts_with("auth-required"),
+        "got: {}",
+        ok.message
+    );
+}
+
+#[tokio::test]
+async fn test_protected_event_in_open_mode() {
+    // With auth off, the challenge arrives with the first auth-required rejection.
+    let relay = common::TestRelay::start_open().await;
+    let event = sign_event(ALICE_SK, 1, "protected, open relay", vec![vec!["-".into()]]);
+
+    let mut alice = relay.connect().await;
+    alice.challenge = protected_rejection_challenge(&mut alice, &event).await;
+    let replies = alice.authenticate(ALICE_SK).await;
+    assert_eq!(replies[0][2], true, "auth should succeed: {replies:?}");
+    alice.publish(&event).await;
+}
+
+/// Publishes a protected event unauthenticated; returns the AUTH challenge sent with the rejection.
+async fn protected_rejection_challenge(client: &mut common::TestClient, event: &Value) -> String {
+    let msg = serde_json::to_string(&("EVENT", event)).unwrap();
+    let replies = client.send(&msg).await;
+    assert_eq!(replies.len(), 2, "expected AUTH then OK, got: {replies:?}");
+    assert_eq!(replies[0][0], "AUTH");
+    assert_eq!(replies[1][0], "OK");
+    assert_eq!(replies[1][2], false);
+    assert!(replies[1][3].as_str().unwrap().starts_with("auth-required"));
+    replies[0][1].as_str().unwrap().to_string()
 }
 
 #[tokio::test]
@@ -503,64 +545,19 @@ async fn test_sub_id_validation() {
 }
 
 #[tokio::test]
-async fn test_expired_event_rejected() {
+async fn test_expiration_tag_rejected() {
     let relay = common::TestRelay::start_open().await;
     let mut client = relay.connect().await;
 
-    let event = sign_event(
-        ALICE_SK,
-        1,
-        "already expired",
-        vec![vec!["expiration".into(), "1000000000".into()]],
+    let tags = vec![vec!["expiration".into(), "9999999999".into()]];
+    let ok = client
+        .publish_ok(&sign_event(ALICE_SK, 1, "temporary", tags))
+        .await;
+    assert!(
+        !ok.accepted && ok.message.contains("NIP-40"),
+        "got: {}",
+        ok.message
     );
-    let ok = client.publish_ok(&event).await;
-    assert!(!ok.accepted);
-    assert!(ok.message.contains("expired"));
-}
-
-#[tokio::test]
-async fn test_unexpired_event_returned() {
-    let relay = common::TestRelay::start_open().await;
-    let mut client = relay.connect().await;
-
-    let future_ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs()
-        + 86400;
-    let event = sign_event(
-        ALICE_SK,
-        1,
-        "not expired",
-        vec![vec!["expiration".into(), future_ts.to_string()]],
-    );
-    let event_id = client.publish(&event).await;
-
-    let events = client.query("exp", json!({"ids": [&event_id]})).await;
-    assert_eq!(events.len(), 1);
-}
-
-#[tokio::test]
-async fn test_expired_event_not_queried() {
-    let relay = common::TestRelay::start_open().await;
-    let mut client = relay.connect().await;
-
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let event = sign_event(
-        ALICE_SK,
-        1,
-        "will expire",
-        vec![vec!["expiration".into(), (now + 1).to_string()]],
-    );
-    let event_id = client.publish(&event).await;
-
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-
-    let events = client.query("expired", json!({"ids": [&event_id]})).await;
-    assert_eq!(events.len(), 0, "expired event should not be returned");
 }
 
 #[tokio::test]
@@ -572,6 +569,25 @@ async fn test_disallowed_kind_rejected() {
     let ok = client.publish_ok(&event).await;
     assert!(!ok.accepted);
     assert!(ok.message.contains("kind 9999 not accepted"));
+}
+
+#[tokio::test]
+async fn test_deprecated_recommend_relay_rejected() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+
+    let event = sign_event(ALICE_SK, 2, "wss://relay.example.com", vec![]);
+    let ok = client.publish_ok(&event).await;
+    assert!(!ok.accepted);
+    assert!(
+        ok.message.contains("kind 2 not accepted"),
+        "got: {}",
+        ok.message
+    );
+
+    // Its replacement, the NIP-65 relay list, is accepted.
+    let tags = vec![vec!["r".to_string(), "wss://relay.example.com".to_string()]];
+    client.publish(&sign_event(ALICE_SK, 10002, "", tags)).await;
 }
 
 #[tokio::test]
@@ -869,4 +885,101 @@ async fn test_snapshot_with_whitelist() {
     let pubkeys: Vec<&str> = whitelisted.iter().map(|v| v.as_str().unwrap()).collect();
     assert!(pubkeys.contains(&alice_pubkey.as_str()));
     assert!(pubkeys.contains(&bob_pubkey.as_str()));
+}
+
+#[tokio::test]
+async fn test_client_limit_clamped_to_max() {
+    let relay = common::TestRelay::start_with_overrides(false, |cfg| {
+        cfg.default_query_limit = 2;
+    })
+    .await;
+    let mut alice = relay.connect().await;
+    for i in 0..3u64 {
+        alice
+            .publish(&sign_event_at(
+                ALICE_SK,
+                1,
+                &format!("n{i}"),
+                vec![],
+                1_000_000 + i,
+            ))
+            .await;
+    }
+
+    assert_eq!(alice.query("none", json!({"kinds": [1]})).await.len(), 2);
+    assert_eq!(
+        alice
+            .query("huge", json!({"kinds": [1], "limit": 4294967295u64}))
+            .await
+            .len(),
+        2
+    );
+    assert_eq!(
+        alice
+            .query("one", json!({"kinds": [1], "limit": 1}))
+            .await
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn test_large_follow_list_accepted() {
+    let relay = common::TestRelay::start_open().await;
+    let mut alice = relay.connect().await;
+
+    let tags: Vec<Vec<String>> = (0..3000u32)
+        .map(|i| {
+            vec![
+                "p".into(),
+                format!("{i:064x}"),
+                "wss://relay.example.com".into(),
+            ]
+        })
+        .collect();
+    let event = sign_event_at(ALICE_SK, 3, "", tags, 1_000_000);
+    assert!(serde_json::to_string(&event).unwrap().len() > 256 * 1024);
+    alice.publish(&event).await;
+
+    let (pubkey, _) = keypair_from_hex(ALICE_SK);
+    let got = alice
+        .query("follows", json!({"kinds": [3], "authors": [pubkey]}))
+        .await;
+    assert_eq!(got[0]["tags"].as_array().unwrap().len(), 3000);
+}
+
+#[tokio::test]
+async fn test_indexed_tag_value_capped() {
+    let relay = common::TestRelay::start_open().await;
+    let mut alice = relay.connect().await;
+    let tag = |name: &str, len: usize| vec![vec![name.to_string(), "a".repeat(len)]];
+
+    alice
+        .publish(&sign_event_at(ALICE_SK, 1, "ok", tag("t", 1024), 1_000_000))
+        .await;
+
+    let ok = alice
+        .publish_ok(&sign_event_at(
+            ALICE_SK,
+            1,
+            "big",
+            tag("t", 1025),
+            1_000_001,
+        ))
+        .await;
+    assert!(
+        !ok.accepted && ok.message.contains("tag value exceeds 1024 bytes"),
+        "got: {}",
+        ok.message
+    );
+
+    alice
+        .publish(&sign_event_at(
+            ALICE_SK,
+            9735,
+            "",
+            tag("description", 4096),
+            1_000_002,
+        ))
+        .await;
 }

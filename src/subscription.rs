@@ -3,9 +3,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
-use crate::event::{Event, is_expired};
+use crate::event::Event;
 
 const MAX_FILTER_LIST: usize = 50;
 
@@ -132,13 +130,6 @@ impl Filter {
             if !event_has_tag(event, tag_name, values) {
                 return false;
             }
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if is_expired(&event.tags, now) {
-            return false;
         }
         true
     }

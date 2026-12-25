@@ -1,17 +1,29 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
 use crate::config::Config;
 use crate::db::Db;
 use crate::event::Event;
+use crate::limiter::{KeyedLimiter, Rate};
 use crate::writer::BatchWriter;
 
 pub struct BroadcastEvent {
     pub event: Arc<Event>,
     pub raw: Arc<str>,
+}
+
+/// Who a write counts against. With auth on, the pubkey proven by AUTH. With auth
+/// off, keys are free to create, so the client IP.
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+pub enum SenderKey {
+    Pubkey(String),
+    Ip(IpAddr),
 }
 
 struct AbuseRecord {
@@ -20,11 +32,66 @@ struct AbuseRecord {
     suspended_until: Option<Instant>,
 }
 
+const ABUSE_PRUNE_THRESHOLD: usize = 1000;
+
+struct AbuseRecords {
+    map: HashMap<SenderKey, AbuseRecord>,
+    prune_at: usize,
+}
+
 pub struct AbuseSnapshot {
-    pub pubkey: String,
+    pub key_type: &'static str,
+    pub id: String,
     pub violations: u32,
     pub suspended: bool,
     pub suspend_remaining_secs: u64,
+}
+
+#[derive(Default)]
+pub struct Rejections {
+    pub connections: AtomicU64,
+    pub messages: AtomicU64,
+    pub events: AtomicU64,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct RejectionCounts {
+    pub connections: u64,
+    pub messages: u64,
+    pub events: u64,
+}
+
+impl Rejections {
+    pub fn counts(&self) -> RejectionCounts {
+        RejectionCounts {
+            connections: self.connections.load(Ordering::Relaxed),
+            messages: self.messages.load(Ordering::Relaxed),
+            events: self.events.load(Ordering::Relaxed),
+        }
+    }
+}
+
+pub enum ConnReject {
+    TooManyConnections,
+    TooFast(Duration),
+}
+
+/// One of an IP's concurrent connection slots. Dropping it frees the slot.
+pub struct ConnSlot {
+    counts: Arc<Mutex<HashMap<IpAddr, u32>>>,
+    ip: IpAddr,
+}
+
+impl Drop for ConnSlot {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().unwrap();
+        if let Some(n) = counts.get_mut(&self.ip) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
 }
 
 pub struct Relay {
@@ -36,8 +103,14 @@ pub struct Relay {
     pub homepage: String,
     pub og_image: Vec<u8>,
     pub ws_connections: AtomicUsize,
-    rate_limits: Mutex<HashMap<String, Instant>>,
-    abuse_records: Mutex<HashMap<String, AbuseRecord>>,
+    pub message_rate: Rate,
+    pub rejections: Rejections,
+    conns_per_ip: Arc<Mutex<HashMap<IpAddr, u32>>>,
+    conn_rate: KeyedLimiter<IpAddr>,
+    event_rate: KeyedLimiter<SenderKey>,
+    daily_rate: KeyedLimiter<SenderKey>,
+    abuse_records: Mutex<AbuseRecords>,
+    ip_salt: [u8; 32],
 }
 
 impl Relay {
@@ -48,17 +121,49 @@ impl Relay {
         let nip11 = crate::nip11::nip11_json(&config);
         let og_image = crate::og::generate(&config);
         let homepage = crate::homepage::homepage_html(&config);
+
+        let second = Duration::from_secs(1);
+        let minute = Duration::from_secs(60);
+        let day = Duration::from_secs(86_400);
+        let messages_per_second = config.messages_per_second;
+        let connections_per_minute = config.connections_per_minute;
+        let events_per_day = config.events_per_day;
+
+        let mut ip_salt = [0u8; 32];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut ip_salt);
+
         Self {
             db,
             writer,
             broadcast_tx,
-            config,
             nip11,
             homepage,
             og_image,
             ws_connections: AtomicUsize::new(0),
-            rate_limits: Mutex::new(HashMap::new()),
-            abuse_records: Mutex::new(HashMap::new()),
+            message_rate: Rate::new(
+                messages_per_second.saturating_mul(5),
+                messages_per_second,
+                second,
+            ),
+            rejections: Rejections::default(),
+            conns_per_ip: Arc::new(Mutex::new(HashMap::new())),
+            conn_rate: KeyedLimiter::new(Rate::new(
+                connections_per_minute,
+                connections_per_minute,
+                minute,
+            )),
+            event_rate: KeyedLimiter::new(Rate::new(
+                config.event_burst,
+                config.events_per_minute,
+                minute,
+            )),
+            daily_rate: KeyedLimiter::new(Rate::new(events_per_day, events_per_day, day)),
+            abuse_records: Mutex::new(AbuseRecords {
+                map: HashMap::new(),
+                prune_at: ABUSE_PRUNE_THRESHOLD,
+            }),
+            ip_salt,
+            config,
         }
     }
 
@@ -72,28 +177,46 @@ impl Relay {
             .saturating_sub(1)
     }
 
-    pub fn check_rate_limit(&self, pubkey: &str) -> bool {
-        let interval = Duration::from_millis(self.config.min_event_interval_ms);
-        if interval.is_zero() {
-            return true;
+    /// Every attempt counts toward the connect rate, even ones refused for the cap.
+    pub fn admit_connection(&self, ip: IpAddr) -> Result<ConnSlot, ConnReject> {
+        self.conn_rate
+            .take(&ip, Instant::now())
+            .map_err(ConnReject::TooFast)?;
+
+        let mut counts = self.conns_per_ip.lock().unwrap();
+        let count = counts.entry(ip).or_insert(0);
+        let max = self.config.max_connections_per_ip;
+        if max > 0 && *count >= max {
+            return Err(ConnReject::TooManyConnections);
         }
-        let now = Instant::now();
-        let mut limits = self.rate_limits.lock().unwrap();
-        if let Some(last) = limits.get(pubkey)
-            && now.duration_since(*last) < interval
-        {
-            return false;
-        }
-        limits.insert(pubkey.to_string(), now);
-        true
+        *count += 1;
+        Ok(ConnSlot {
+            counts: Arc::clone(&self.conns_per_ip),
+            ip,
+        })
     }
 
-    pub fn record_abuse(&self, pubkey: &str) {
+    pub fn sender_key(&self, pubkey: &str, ip: IpAddr) -> SenderKey {
+        if self.config.require_auth {
+            SenderKey::Pubkey(pubkey.to_string())
+        } else {
+            SenderKey::Ip(ip)
+        }
+    }
+
+    pub fn take_write_token(&self, sender: &SenderKey) -> Result<(), Duration> {
+        let now = Instant::now();
+        // Burst first, so events it rejects don't use up the daily quota.
+        self.event_rate.take(sender, now)?;
+        self.daily_rate.take(sender, now)
+    }
+
+    pub fn record_abuse(&self, sender: &SenderKey) {
         let window = Duration::from_secs(self.config.abuse_strike_window_secs);
         let now = Instant::now();
         let mut records = self.abuse_records.lock().unwrap();
 
-        let record = records.entry(pubkey.to_string()).or_insert(AbuseRecord {
+        let record = records.map.entry(sender.clone()).or_insert(AbuseRecord {
             violations: 0,
             first_violation: now,
             suspended_until: None,
@@ -109,50 +232,66 @@ impl Relay {
         if record.violations >= self.config.abuse_strike_limit {
             let suspend = Duration::from_secs(self.config.abuse_suspend_secs);
             record.suspended_until = Some(now + suspend);
+            let (key_type, id) = self.public_id(sender);
             eprintln!(
-                "abuse: suspended pubkey={} for {}s ({} violations)",
-                &pubkey[..pubkey.len().min(16)],
+                "abuse: suspended {key_type}={} for {}s ({} violations)",
+                &id[..16],
                 self.config.abuse_suspend_secs,
                 record.violations
             );
         }
 
-        if records.len() > 1000 {
-            records.retain(|_, r| {
+        if records.map.len() > records.prune_at {
+            records.map.retain(|_, r| {
                 r.suspended_until.is_some_and(|t| t > now)
                     || now.duration_since(r.first_violation) <= window
             });
+            records.prune_at = ABUSE_PRUNE_THRESHOLD.max(records.map.len() * 2);
         }
     }
 
-    pub fn is_suspended(&self, pubkey: &str) -> bool {
+    pub fn suspension_remaining(&self, sender: &SenderKey) -> Option<Duration> {
+        let now = Instant::now();
         let records = self.abuse_records.lock().unwrap();
-        match records.get(pubkey) {
-            Some(r) => r.suspended_until.is_some_and(|t| t > Instant::now()),
-            None => false,
-        }
+        let until = records.map.get(sender)?.suspended_until?;
+        until.checked_duration_since(now).filter(|d| !d.is_zero())
     }
 
     pub fn abuse_snapshot(&self) -> Vec<AbuseSnapshot> {
         let now = Instant::now();
         let records = self.abuse_records.lock().unwrap();
         records
+            .map
             .iter()
-            .filter(|(_, r)| r.violations > 0)
-            .map(|(pubkey, r)| {
-                let suspended = r.suspended_until.is_some_and(|t| t > now);
+            .map(|(sender, r)| {
                 let remaining = r
                     .suspended_until
-                    .filter(|t| *t > now)
-                    .map(|t| t.duration_since(now).as_secs())
-                    .unwrap_or(0);
+                    .and_then(|t| t.checked_duration_since(now))
+                    .unwrap_or_default();
+                let (key_type, id) = self.public_id(sender);
                 AbuseSnapshot {
-                    pubkey: pubkey.clone(),
+                    key_type,
+                    id,
                     violations: r.violations,
-                    suspended,
-                    suspend_remaining_secs: remaining,
+                    suspended: !remaining.is_zero(),
+                    suspend_remaining_secs: remaining.as_secs(),
                 }
             })
             .collect()
+    }
+
+    /// Pubkeys are shown as-is. IPs are shown as a salted hash so the admin can
+    /// tell them apart without ever seeing the address.
+    fn public_id(&self, sender: &SenderKey) -> (&'static str, String) {
+        match sender {
+            SenderKey::Pubkey(pubkey) => ("pubkey", pubkey.clone()),
+            SenderKey::Ip(ip) => {
+                let hash = Sha256::new()
+                    .chain_update(self.ip_salt)
+                    .chain_update(ip.to_string())
+                    .finalize();
+                ("ip", hex::encode(&hash[..8]))
+            }
+        }
     }
 }

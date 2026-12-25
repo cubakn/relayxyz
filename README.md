@@ -8,12 +8,12 @@ Lightweight, short note, Nostr relay in Rust.
 
 - **NIP-42 auth + whitelist.** Opt-in. Clients prove identity, relay checks pubkey against a whitelist managed via admin API. Wire it to payments, invites, whatever
 - **Short notes.** Kind 1 capped at 280 graphemes. This is a relay for X/Twitter-length posts, not longform content
-- **Opinionated policy.** Small kind allowlist, per-pubkey rate limiting, future timestamp rejection. The defaults are the product
-- **Single binary.** [redb](https://github.com/cberner/redb) storage, under 2,500 lines of Rust
+- **Opinionated policy.** Small kind allowlist, layered rate limiting (per IP, per connection, per sender), future timestamp rejection. The defaults are the product
+- **Single binary.** [redb](https://github.com/cberner/redb) storage, about 3,500 lines of Rust
 
 ## Supported NIPs
 
-[01](https://github.com/nostr-protocol/nips/blob/master/01.md), [02](https://github.com/nostr-protocol/nips/blob/master/02.md), [04](https://github.com/nostr-protocol/nips/blob/master/04.md), [09](https://github.com/nostr-protocol/nips/blob/master/09.md), [11](https://github.com/nostr-protocol/nips/blob/master/11.md), [18](https://github.com/nostr-protocol/nips/blob/master/18.md), [22](https://github.com/nostr-protocol/nips/blob/master/22.md), [25](https://github.com/nostr-protocol/nips/blob/master/25.md), [40](https://github.com/nostr-protocol/nips/blob/master/40.md), [42](https://github.com/nostr-protocol/nips/blob/master/42.md), [51](https://github.com/nostr-protocol/nips/blob/master/51.md), [65](https://github.com/nostr-protocol/nips/blob/master/65.md), [70](https://github.com/nostr-protocol/nips/blob/master/70.md)
+[01](https://github.com/nostr-protocol/nips/blob/master/01.md), [02](https://github.com/nostr-protocol/nips/blob/master/02.md), [04](https://github.com/nostr-protocol/nips/blob/master/04.md), [09](https://github.com/nostr-protocol/nips/blob/master/09.md), [11](https://github.com/nostr-protocol/nips/blob/master/11.md), [18](https://github.com/nostr-protocol/nips/blob/master/18.md), [22](https://github.com/nostr-protocol/nips/blob/master/22.md), [25](https://github.com/nostr-protocol/nips/blob/master/25.md), [42](https://github.com/nostr-protocol/nips/blob/master/42.md), [51](https://github.com/nostr-protocol/nips/blob/master/51.md), [65](https://github.com/nostr-protocol/nips/blob/master/65.md), [70](https://github.com/nostr-protocol/nips/blob/master/70.md)
 
 ## Quick start
 
@@ -78,6 +78,7 @@ Environment variables, loaded from `.env` via [dotenvy](https://github.com/allan
 |----------|---------|-------------|
 | `RELAY_BIND` | `0.0.0.0:7777` | Listen address |
 | `RELAY_DB_PATH` | `relay.redb` | redb file path |
+| `RELAY_REAL_IP_HEADER` | *(unset: socket address)* | Header holding the real client IP when behind a reverse proxy, e.g. `X-Forwarded-For` or `CF-Connecting-IP`. See [Running behind a proxy](#running-behind-a-proxy) |
 
 **Authentication & Policy:**
 
@@ -86,7 +87,7 @@ Environment variables, loaded from `.env` via [dotenvy](https://github.com/allan
 | `RELAY_REQUIRE_AUTH` | `false` | Require NIP-42 authentication + whitelist before publishing |
 | `RELAY_URL` | *(none)* | Public-facing URL, e.g. `wss://relay.example.com` (required when auth is enabled). Must match the URL clients connect to |
 | `RELAY_ADMIN_KEY` | *(none)* | Bearer token for admin API (required when auth is enabled) |
-| `RELAY_ALLOWED_KINDS` | `0,1,2,3,4,5,6,7,16,1111,9735,10000,10001,10002` | Comma-separated event kinds |
+| `RELAY_ALLOWED_KINDS` | `0,1,3,4,5,6,7,16,1111,9735,10000,10001,10002` | Comma-separated event kinds |
 | `RELAY_MAX_CONTENT_GRAPHEMES` | `280` | Text note and repost content limit |
 | `RELAY_PAYMENTS_URL` | *(omitted)* | URL where users can pay for relay access (NIP-11) |
 | `RELAY_ADMISSION_FEE_MSATS` | *(omitted)* | One-time admission fee in millisatoshis (NIP-11) |
@@ -95,13 +96,31 @@ Environment variables, loaded from `.env` via [dotenvy](https://github.com/allan
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `RELAY_MIN_EVENT_INTERVAL_MS` | `1000` | Per-pubkey rate limit interval in ms (0 to disable) |
 | `RELAY_MAX_SUBSCRIPTIONS` | `20` | Per-connection subscription cap |
-| `RELAY_MAX_MESSAGE_LENGTH` | `65536` | WebSocket max message size |
-| `RELAY_DEFAULT_QUERY_LIMIT` | `500` | Default REQ limit |
+| `RELAY_MAX_MESSAGE_LENGTH` | `524288` | WebSocket max message size (512 KB fits follow lists of ~5,000+ follows) |
+| `RELAY_DEFAULT_QUERY_LIMIT` | `500` | Events per filter when the client sets no limit, and the max a client limit is clamped to |
 | `RELAY_ABUSE_STRIKE_LIMIT` | `10` | Rate limit violations before disconnect + suspension |
 | `RELAY_ABUSE_STRIKE_WINDOW_SECS` | `60` | Rolling window for counting strikes |
-| `RELAY_ABUSE_SUSPEND_SECS` | `300` | How long a suspended pubkey is blocked |
+| `RELAY_ABUSE_SUSPEND_SECS` | `300` | How long a suspended sender is blocked |
+
+**Rate Limits:**
+
+Every limit is a token bucket: a sender can spend up to the burst at once, and the bucket refills continuously at the sustained rate. Set any of these to `0` to disable that limit.
+
+| Variable | Default | Keyed by | Description |
+|----------|---------|----------|-------------|
+| `RELAY_MAX_CONNECTIONS_PER_IP` | `20` | IP | Concurrent WebSocket connections. Over the cap, the upgrade gets HTTP `429` |
+| `RELAY_CONNECTIONS_PER_MINUTE` | `30` | IP | New WebSocket connections per minute (HTTP `429` with `Retry-After`) |
+| `RELAY_MESSAGES_PER_SECOND` | `10` | connection | Messages of any type, with a burst of 5 seconds' worth (50) since clients send many REQs on connect |
+| `RELAY_EVENT_BURST` | `20` | sender | Events that can be published back-to-back |
+| `RELAY_EVENTS_PER_MINUTE` | `20` | sender | Sustained event rate once the burst is spent (one every 3s) |
+| `RELAY_EVENTS_PER_DAY` | `1000` | sender | Daily event cap |
+
+The **sender** is the authenticated pubkey when `RELAY_REQUIRE_AUTH=true`, and the client IP when it's off (keys are free in open mode, so a per-pubkey limit would be meaningless). IPv6 clients are grouped by `/64`.
+
+Rejections tell the client how long to wait: `["OK", <id>, false, "rate-limited: slow down, retry in 3s"]` for events, `["CLOSED", <sub_id>, "rate-limited: ..."]` for subscriptions, and a `NOTICE` for anything else. Every rejection is a strike; `RELAY_ABUSE_STRIKE_LIMIT` strikes within the window disconnects the socket, and write-limit strikes also suspend the sender for `RELAY_ABUSE_SUSPEND_SECS`.
+
+Once a minute, if anything was rejected, the relay logs one summary line, e.g. `rate-limit (60s): events=12 (by ip), messages=0, connections=3`. IP addresses are kept in memory only and never logged or stored.
 
 ## Admin API
 
@@ -143,7 +162,8 @@ Returns a JSON audit snapshot of the relay database:
 | `kind_0_profiles` | All kind 0 (metadata) events |
 | `kind_1_events` | All kind 1 (text note) events |
 | `kind_5_deletions` | All kind 5 (deletion) events |
-| `abuse` | Active abuse records: pubkey, violations, suspended, suspend_remaining_secs |
+| `abuse` | Active abuse records: `key_type` (`pubkey` or `ip`), `id`, violations, suspended, suspend_remaining_secs. For IPs, `id` is a short salted hash (salt is random per process), never the address |
+| `rate_limits` | Rejection totals since startup: `rejected_connections`, `rejected_messages`, `rejected_events` |
 
 ### Response format
 
@@ -206,6 +226,32 @@ relay.example.com {
 }
 ```
 
+### Running behind a proxy
+
+Behind a reverse proxy, every connection comes from the proxy's address, so all clients would share one IP's limits. Tell the relay which header carries the real client IP, and bind it to loopback so nobody can reach it directly and fake that header:
+
+```bash
+RELAY_BIND=127.0.0.1:7777
+RELAY_REAL_IP_HEADER=X-Forwarded-For
+```
+
+For comma-separated headers like `X-Forwarded-For`, the relay uses the rightmost entry: the one your proxy appended. If the header is missing or unparseable, it falls back to the socket address. The relay warns at startup if the header is set on a non-loopback bind, or if it's bound to loopback with no header set.
+
+- **Caddy** sets `X-Forwarded-For` by default. Use `RELAY_REAL_IP_HEADER=X-Forwarded-For` with the config above.
+- **nginx** needs it set explicitly, then use `X-Forwarded-For` (or `X-Real-IP` with the second line):
+
+  ```nginx
+  location / {
+      proxy_pass http://127.0.0.1:7777;
+      proxy_http_version 1.1;
+      proxy_set_header Upgrade $http_upgrade;
+      proxy_set_header Connection "upgrade";
+      proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+      # or: proxy_set_header X-Real-IP $remote_addr;
+  }
+  ```
+- **Cloudflare** (proxied DNS): use `RELAY_REAL_IP_HEADER=CF-Connecting-IP`. With Caddy or nginx behind Cloudflare, keep this setting rather than `X-Forwarded-For`; they pass the header through, and their own `X-Forwarded-For` entry would be a Cloudflare address. Only trust it if your origin accepts traffic from Cloudflare alone (firewall or authenticated origin pulls), since anyone reaching the origin directly can set it.
+
 ## Performance
 
 Benchmarks run with rate limiting disabled, auth off, using [`maxstress`](examples/maxstress.rs). It pre-signs all events before the clock starts so the relay is the only bottleneck.
@@ -255,7 +301,9 @@ cargo zigbuild --release --target x86_64-unknown-linux-musl
 cargo zigbuild --release --target x86_64-unknown-linux-musl --example maxstress
 
 # on the server
-RELAY_REQUIRE_AUTH=false RELAY_MIN_EVENT_INTERVAL_MS=0 \
+RELAY_REQUIRE_AUTH=false \
+  RELAY_MAX_CONNECTIONS_PER_IP=0 RELAY_CONNECTIONS_PER_MINUTE=0 RELAY_MESSAGES_PER_SECOND=0 \
+  RELAY_EVENT_BURST=0 RELAY_EVENTS_PER_MINUTE=0 RELAY_EVENTS_PER_DAY=0 \
   RELAY_DB_PATH=/tmp/bench.redb RELAY_BIND=127.0.0.1:9999 \
   ./relayxyz &
 
@@ -270,7 +318,8 @@ RELAY_REQUIRE_AUTH=false RELAY_MIN_EVENT_INTERVAL_MS=0 \
 | `main.rs` | Tokio server, accept loop, graceful shutdown (ctrl-c) |
 | `lib.rs` | Public module re-exports |
 | `config.rs` | Env-based config struct |
-| `relay.rs` | Shared state: DB, broadcast channel (cap 4096), NIP-11, connection counter, per-pubkey rate limiter, abuse tracking + suspension |
+| `relay.rs` | Shared state: DB, broadcast channel (cap 4096), NIP-11, connection counter, per-IP connection slots, write limiters, abuse tracking + suspension, rejection counters |
+| `limiter.rs` | Token bucket primitive (`Rate`, `Bucket`) and `KeyedLimiter` (one bucket per key, self-pruning) |
 | `writer.rs` | Batch write pipeline: collects events over 5ms windows into single redb transactions |
 | `connection.rs` | HTTP router + WebSocket handler, NIP-42 AUTH challenge/response, per-connection violation tracking |
 | `event.rs` | Nostr event struct, id/sig verification (schnorr/secp256k1), validation constants |

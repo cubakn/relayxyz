@@ -57,13 +57,20 @@ impl TestRelay {
             description: "test relay".into(),
             pubkey: String::new(),
             contact: String::new(),
-            allowed_kinds: vec![0, 1, 2, 3, 4, 5, 6, 7, 16, 1111, 9735, 10000, 10001, 10002],
+            allowed_kinds: vec![0, 1, 3, 4, 5, 6, 7, 16, 1111, 9735, 10000, 10001, 10002],
             max_content_graphemes: 180,
             max_subscriptions: 20,
-            max_message_length: 65536,
+            max_message_length: 524288,
             default_query_limit: 500,
             icon_url: "http://localhost:7777/public/logo".into(),
-            min_event_interval_ms: 0,
+            // Rate limits are off unless a test turns them on.
+            real_ip_header: None,
+            max_connections_per_ip: 0,
+            connections_per_minute: 0,
+            messages_per_second: 0,
+            event_burst: 0,
+            events_per_minute: 0,
+            events_per_day: 0,
             abuse_strike_limit: 10,
             abuse_strike_window_secs: 60,
             abuse_suspend_secs: 300,
@@ -88,7 +95,7 @@ impl TestRelay {
                 loop {
                     tokio::select! {
                         result = listener.accept() => {
-                            let (stream, _addr) = match result {
+                            let (stream, addr) = match result {
                                 Ok(v) => v,
                                 Err(_) => continue,
                             };
@@ -98,7 +105,7 @@ impl TestRelay {
                                 let io = TokioIo::new(stream);
                                 let service = service_fn(move |req| {
                                     let relay = relay.clone();
-                                    async move { connection::handle_request(req, relay).await }
+                                    async move { connection::handle_request(req, relay, addr).await }
                                 });
                                 let mut conn = std::pin::pin!(
                                     http1::Builder::new()
@@ -147,10 +154,39 @@ impl TestRelay {
     }
 
     pub async fn connect(&self) -> TestClient {
-        let url = format!("ws://{}/", self.addr);
-        let (ws, _) = tokio_tungstenite::connect_async(&url)
-            .await
-            .expect("ws connect failed");
+        self.connect_with_headers(&[]).await
+    }
+
+    /// Extra headers let tests fake a client IP through `real_ip_header`.
+    pub async fn connect_with_headers(&self, headers: &[(&str, &str)]) -> TestClient {
+        match self.try_connect_with_headers(headers).await {
+            Ok(client) => client,
+            Err(status) => panic!("ws connect failed with HTTP {status}"),
+        }
+    }
+
+    /// Returns the HTTP status if the upgrade is refused.
+    pub async fn try_connect_with_headers(
+        &self,
+        headers: &[(&str, &str)],
+    ) -> Result<TestClient, u16> {
+        use tungstenite::client::IntoClientRequest;
+        use tungstenite::http::{HeaderName, HeaderValue};
+
+        let mut request = format!("ws://{}/", self.addr)
+            .into_client_request()
+            .unwrap();
+        for (name, value) in headers {
+            request.headers_mut().append(
+                HeaderName::from_bytes(name.as_bytes()).unwrap(),
+                HeaderValue::from_str(value).unwrap(),
+            );
+        }
+        let ws = match tokio_tungstenite::connect_async(request).await {
+            Ok((ws, _)) => ws,
+            Err(tungstenite::Error::Http(response)) => return Err(response.status().as_u16()),
+            Err(e) => panic!("ws connect failed: {e}"),
+        };
         let (sink, mut stream) = ws.split();
 
         let challenge = if self.require_auth {
@@ -166,11 +202,11 @@ impl TestRelay {
             String::new()
         };
 
-        TestClient {
+        Ok(TestClient {
             sink,
             stream,
             challenge,
-        }
+        })
     }
 
     pub async fn authed_client(&self, secret_hex: &str) -> TestClient {
@@ -303,6 +339,38 @@ impl TestClient {
             }
         }
         replies
+    }
+
+    pub async fn send_raw(&mut self, msg: &str) {
+        self.sink.send(Message::Text(msg.into())).await.unwrap();
+    }
+
+    pub async fn close(mut self) {
+        let _ = self.sink.send(Message::Close(None)).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(Ok(_)) = self.stream.next().await {}
+        })
+        .await;
+    }
+
+    /// Returns the messages received and whether the server closed the connection.
+    pub async fn collect_until_closed(&mut self, timeout: Duration) -> (Vec<Value>, bool) {
+        let mut replies = Vec::new();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match tokio::time::timeout_at(deadline, self.stream.next()).await {
+                Ok(Some(Ok(Message::Text(text)))) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                        replies.push(val);
+                    }
+                }
+                Ok(Some(Ok(Message::Close(_)))) | Ok(None) | Ok(Some(Err(_))) => {
+                    return (replies, true);
+                }
+                Ok(Some(Ok(_))) => continue,
+                Err(_) => return (replies, false),
+            }
+        }
     }
 
     /// Send raw message, collect replies.

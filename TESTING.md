@@ -6,7 +6,7 @@
 cargo test
 ```
 
-43 integration tests covering auth, publishing, queries, replaceable events, deletion, tags, expiration, kind validation, and edge cases. All run against an in-process relay with a temp database. Rate limiting is disabled in tests.
+58 integration tests covering auth, publishing, queries, replaceable events, deletion, tags, kind validation, rate limits, and edge cases. All run against an in-process relay with a temp database. Rate limiting is disabled in tests.
 
 ### Stress test
 
@@ -97,7 +97,7 @@ curl -s -X POST http://localhost:7777/admin/pubkey \
 curl -s -H "Accept: application/nostr+json" http://localhost:7777/ | jq
 ```
 
-**Expected:** JSON with `name`, `supported_nips: [1, 2, 4, 9, 11, 18, 22, 25, 40, 42, 51, 65, 70]`, and `limitation.auth_required` matching `RELAY_REQUIRE_AUTH`.
+**Expected:** JSON with `name`, `supported_nips: [1, 2, 4, 9, 11, 18, 22, 25, 42, 51, 65, 70]`, and `limitation.auth_required` matching `RELAY_REQUIRE_AUTH`.
 
 ---
 
@@ -227,7 +227,7 @@ nak event -k 1 -c "live event test" --sec $ALICE_SEC --auth ws://localhost:7777
 
 #### 3h. Publish rejected: unknown kind
 
-**Tests:** Only kinds in `RELAY_ALLOWED_KINDS` are accepted (default: 0, 1, 2, 3, 4, 5, 6, 7, 16, 1111, 9735, 10000, 10001, 10002). Kind 6/16 reposts with embedded content are validated against the grapheme limit.
+**Tests:** Only kinds in `RELAY_ALLOWED_KINDS` are accepted (default: 0, 1, 3, 4, 5, 6, 7, 16, 1111, 9735, 10000, 10001, 10002). Kind 6/16 reposts with embedded content are validated against the grapheme limit.
 
 ```bash
 nak event -k 8 -c "kind 8 not allowed" --sec $ALICE_SEC --auth ws://localhost:7777
