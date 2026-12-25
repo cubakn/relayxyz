@@ -4,7 +4,7 @@ use std::sync::Arc;
 use redb::{Database, ReadableTable, TableDefinition};
 
 use crate::error::RelayError;
-use crate::event::{Event, is_replaceable};
+use crate::event::{Event, is_indexable_tag, is_replaceable};
 use crate::subscription::Filter;
 
 const EVENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("events");
@@ -97,61 +97,6 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
-    }
-
-    pub fn write_event(&self, event: &Event, raw_json: &[u8]) -> Result<bool, RelayError> {
-        let tx = self.inner.begin_write()?;
-        {
-            let mut events = tx.open_table(EVENTS)?;
-
-            if events.get(event.id.as_str())?.is_some() {
-                return Ok(false);
-            }
-
-            let mut idx_kind = tx.open_table(IDX_KIND)?;
-            let mut idx_author = tx.open_table(IDX_AUTHOR)?;
-            let mut idx_tag = tx.open_table(IDX_TAG)?;
-
-            if is_replaceable(event.kind) {
-                let start = (event.pubkey.as_str(), event.kind, 0u64, "");
-                let end = (event.pubkey.as_str(), event.kind, u64::MAX, RANGE_END);
-                let range = idx_author.range(start..=end)?;
-                for entry in range {
-                    let entry = entry?;
-                    let (_, _, ts, eid) = entry.0.value();
-                    if ts > event.created_at {
-                        return Ok(false);
-                    }
-                    if ts == event.created_at && eid <= event.id.as_str() {
-                        return Ok(false);
-                    }
-                }
-
-                delete_replaceable(
-                    &mut events,
-                    &mut idx_kind,
-                    &mut idx_author,
-                    &mut idx_tag,
-                    &event.pubkey,
-                    event.kind,
-                )?;
-            }
-
-            events.insert(event.id.as_str(), raw_json)?;
-            idx_kind.insert((event.kind, event.created_at, event.id.as_str()), ())?;
-            idx_author.insert(
-                (
-                    event.pubkey.as_str(),
-                    event.kind,
-                    event.created_at,
-                    event.id.as_str(),
-                ),
-                (),
-            )?;
-            insert_tag_entries(&mut idx_tag, event)?;
-        }
-        tx.commit()?;
-        Ok(true)
     }
 
     pub fn write_event_batch(
@@ -337,7 +282,7 @@ impl Db {
         let events_table = tx.open_table(EVENTS)?;
         let mut results = Vec::new();
         let mut seen = HashSet::new();
-        let limit = filter.limit.unwrap_or(default_limit) as usize;
+        let limit = filter.limit.map_or(default_limit, |l| l.min(default_limit)) as usize;
 
         if let Some(ref ids) = filter.ids {
             for id in ids {
@@ -345,18 +290,10 @@ impl Db {
                     break;
                 }
                 if id.len() == 64 {
-                    if let Some(val) = events_table.get(id.as_str())? {
-                        let data = val.value().to_vec();
-                        match serde_json::from_slice::<Event>(&data) {
-                            Ok(event) => {
-                                if filter.matches_event(&event) && seen.insert(event.id.clone()) {
-                                    results.push(data);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("corrupt event in db (id={id}): {e}");
-                            }
-                        }
+                    if seen.insert(id.clone())
+                        && let Some(val) = events_table.get(id.as_str())?
+                    {
+                        push_if_matches(&mut results, filter, id, val.value(), true);
                     }
                 } else {
                     let upper = format!("{id}\x7f");
@@ -366,17 +303,9 @@ impl Db {
                             break;
                         }
                         let entry = entry?;
-                        let data = entry.1.value().to_vec();
-                        match serde_json::from_slice::<Event>(&data) {
-                            Ok(event) => {
-                                if filter.matches_event(&event) && seen.insert(event.id.clone()) {
-                                    results.push(data);
-                                }
-                            }
-                            Err(e) => {
-                                let eid = entry.0.value();
-                                eprintln!("corrupt event in db (id={eid}): {e}");
-                            }
+                        let eid = entry.0.value();
+                        if seen.insert(eid.to_string()) {
+                            push_if_matches(&mut results, filter, eid, entry.1.value(), true);
                         }
                     }
                 }
@@ -407,17 +336,7 @@ impl Db {
                         if seen.insert(eid.to_string())
                             && let Some(val) = events_table.get(eid)?
                         {
-                            let data = val.value().to_vec();
-                            match serde_json::from_slice::<Event>(&data) {
-                                Ok(event) => {
-                                    if filter.matches_event(&event) {
-                                        results.push(data);
-                                    }
-                                }
-                                Err(e) => {
-                                    eprintln!("corrupt event in db (id={eid}): {e}");
-                                }
-                            }
+                            push_if_matches(&mut results, filter, eid, val.value(), true);
                         }
                     }
                 }
@@ -447,21 +366,8 @@ impl Db {
                         if seen.insert(eid.to_string())
                             && let Some(val) = events_table.get(eid)?
                         {
-                            let data = val.value().to_vec();
-                            if !filter.generic_tags.is_empty() {
-                                match serde_json::from_slice::<Event>(&data) {
-                                    Ok(event) => {
-                                        if filter.matches_event(&event) {
-                                            results.push(data);
-                                        }
-                                    }
-                                    Err(e) => {
-                                        eprintln!("corrupt event in db (id={eid}): {e}");
-                                    }
-                                }
-                            } else {
-                                results.push(data);
-                            }
+                            let check = !filter.generic_tags.is_empty();
+                            push_if_matches(&mut results, filter, eid, val.value(), check);
                         }
                     }
                 }
@@ -489,21 +395,7 @@ impl Db {
                 if seen.insert(eid.to_string())
                     && let Some(val) = events_table.get(eid)?
                 {
-                    let data = val.value().to_vec();
-                    if needs_filter {
-                        match serde_json::from_slice::<Event>(&data) {
-                            Ok(event) => {
-                                if filter.matches_event(&event) {
-                                    results.push(data);
-                                }
-                            }
-                            Err(e) => {
-                                eprintln!("corrupt event in db (id={eid}): {e}");
-                            }
-                        }
-                    } else {
-                        results.push(data);
-                    }
+                    push_if_matches(&mut results, filter, eid, val.value(), needs_filter);
                 }
             }
         }
@@ -511,8 +403,22 @@ impl Db {
     }
 }
 
-fn is_indexable_tag(tag: &[String]) -> bool {
-    tag.len() >= 2 && tag[0].len() == 1 && tag[0].as_bytes()[0].is_ascii_alphabetic()
+fn push_if_matches(
+    results: &mut Vec<Vec<u8>>,
+    filter: &Filter,
+    id: &str,
+    data: &[u8],
+    check: bool,
+) {
+    if !check {
+        results.push(data.to_vec());
+        return;
+    }
+    match serde_json::from_slice::<Event>(data) {
+        Ok(event) if filter.matches_event(&event) => results.push(data.to_vec()),
+        Ok(_) => {}
+        Err(e) => eprintln!("corrupt event in db (id={id}): {e}"),
+    }
 }
 
 fn insert_tag_entries(

@@ -5,6 +5,7 @@ pub mod db;
 pub mod error;
 pub mod event;
 pub mod homepage;
+pub mod limiter;
 pub mod nip11;
 pub mod og;
 pub mod relay;

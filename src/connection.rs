@@ -1,21 +1,26 @@
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::task::Poll;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::Full;
 use hyper::body::Incoming;
-use hyper::{Request, Response, StatusCode};
+use hyper::{HeaderMap, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use tokio_tungstenite::WebSocketStream;
 use tungstenite::Message;
 use tungstenite::protocol::WebSocketConfig;
 
 use crate::admin;
 use crate::event::{Event, is_ephemeral, is_protected};
-use crate::relay::{BroadcastEvent, Relay};
+use crate::limiter::Bucket;
+use crate::relay::{BroadcastEvent, ConnReject, Relay};
 use crate::subscription::{Filter, Subscription};
 use crate::writer::WriteResult;
 
@@ -34,6 +39,8 @@ const MAX_AUTH_WINDOW: u64 = 600;
 const MAX_DRAIN: usize = 64;
 
 struct ConnectionState {
+    ip: IpAddr,
+    message_bucket: Bucket,
     challenge: String,
     authed_pubkeys: HashSet<String>,
     subscriptions: HashMap<String, Subscription>,
@@ -84,6 +91,7 @@ struct PendingEvent {
 pub async fn handle_request(
     req: Request<Incoming>,
     relay: Arc<Relay>,
+    peer: SocketAddr,
 ) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
@@ -210,7 +218,12 @@ pub async fn handle_request(
         }
 
         if is_upgrade(&req) {
-            return ws_upgrade(req, relay).await;
+            let ip = rate_limit_ip(client_ip(
+                req.headers(),
+                peer,
+                relay.config.real_ip_header.as_deref(),
+            ));
+            return ws_upgrade(req, relay, ip).await;
         }
 
         return Response::builder()
@@ -231,10 +244,68 @@ fn is_upgrade(req: &Request<Incoming>) -> bool {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
 }
 
+/// Uses `header` when configured, falling back to the socket peer. In a list like
+/// X-Forwarded-For the rightmost entry is the one our proxy added; entries to its
+/// left came from the client and can be forged.
+pub fn client_ip(headers: &HeaderMap, peer: SocketAddr, header: Option<&str>) -> IpAddr {
+    header
+        .and_then(|name| headers.get_all(name).iter().next_back())
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.rsplit(',').next())
+        .and_then(|entry| parse_ip(entry.trim()))
+        .unwrap_or(peer.ip())
+        .to_canonical()
+}
+
+fn parse_ip(s: &str) -> Option<IpAddr> {
+    s.parse::<IpAddr>()
+        .ok()
+        .or_else(|| s.parse::<SocketAddr>().ok().map(|a| a.ip()))
+}
+
+/// One IPv6 subscriber usually gets a whole /64, so per-IP limits apply to the /64.
+pub fn rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) if !v6.is_loopback() => {
+            let s = v6.segments();
+            IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], s[3], 0, 0, 0, 0))
+        }
+        other => other,
+    }
+}
+
+fn retry_secs(wait: Duration) -> u64 {
+    (wait.as_secs_f64().ceil() as u64).max(1)
+}
+
+fn connection_rejected(reject: ConnReject) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    let mut builder = Response::builder()
+        .status(StatusCode::TOO_MANY_REQUESTS)
+        .header("content-type", "text/plain; charset=utf-8");
+    let body = match reject {
+        ConnReject::TooManyConnections => "rate-limited: too many connections".to_string(),
+        ConnReject::TooFast(wait) => {
+            let secs = retry_secs(wait);
+            builder = builder.header("retry-after", secs);
+            format!("rate-limited: connecting too fast, retry in {secs}s")
+        }
+    };
+    builder.body(Full::new(Bytes::from(body)))
+}
+
 async fn ws_upgrade(
     req: Request<Incoming>,
     relay: Arc<Relay>,
+    ip: IpAddr,
 ) -> Result<Response<Full<Bytes>>, hyper::http::Error> {
+    let slot = match relay.admit_connection(ip) {
+        Ok(slot) => slot,
+        Err(reject) => {
+            relay.rejections.connections.fetch_add(1, Ordering::Relaxed);
+            return connection_rejected(reject);
+        }
+    };
+
     let max_message_length = relay.config.max_message_length;
     let (response, ws_fut) = match hyper_tungstenite_upgrade(req, max_message_length) {
         Ok(pair) => pair,
@@ -246,11 +317,12 @@ async fn ws_upgrade(
     };
 
     tokio::spawn(async move {
+        let _slot = slot;
         match ws_fut.await {
             Ok(ws) => {
                 let count = relay.connect();
                 eprintln!("ws connected (active: {count})");
-                if let Err(e) = handle_ws(ws, &relay).await {
+                if let Err(e) = handle_ws(ws, &relay, ip).await {
                     eprintln!("ws error: {e}");
                 }
                 let count = relay.disconnect();
@@ -316,11 +388,14 @@ fn generate_challenge() -> String {
 async fn handle_ws(
     ws: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
     relay: &Relay,
+    ip: IpAddr,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let (mut sink, mut stream) = ws.split();
     let mut broadcast_rx = relay.broadcast_tx.subscribe();
 
     let mut state = ConnectionState {
+        ip,
+        message_bucket: Bucket::full(&relay.message_rate, Instant::now()),
         challenge: generate_challenge(),
         authed_pubkeys: HashSet::new(),
         subscriptions: HashMap::new(),
@@ -329,7 +404,7 @@ async fn handle_ws(
     };
 
     if relay.config.require_auth {
-        let auth_msg = serde_json::to_string(&("AUTH", &state.challenge))?;
+        let auth_msg = auth_challenge_msg(&state.challenge);
         sink.send(Message::Text(auth_msg.into())).await?;
     }
 
@@ -363,7 +438,6 @@ async fn handle_ws(
                                 break;
                             }
                             HandleResult::PendingWrite { event, raw, event_id, deletion_targets } => {
-                                // Pipeline: drain additional ready messages before awaiting the writer
                                 let mut pending_writes: Vec<PendingEvent> = Vec::new();
                                 let mut pending_deletions: Vec<(String, Vec<String>)> = Vec::new();
                                 if !deletion_targets.is_empty() {
@@ -433,7 +507,6 @@ async fn handle_ws(
                                     }
                                 }
 
-                                // Run NIP-09 deletions per-pubkey
                                 for (pubkey, targets) in &pending_deletions {
                                     match relay.db.delete_events_by_ids(pubkey, targets) {
                                         Ok(deleted) => {
@@ -449,55 +522,28 @@ async fn handle_ws(
                                     }
                                 }
 
-                                if pending_writes.len() == 1 {
-                                    // Single event — use original submit path
-                                    let pe = pending_writes.pop().unwrap();
-                                    let raw_bytes = pe.raw.as_bytes().to_vec();
-                                    match relay.writer.submit(pe.event.clone(), raw_bytes).await {
+                                let batch: Vec<(Arc<Event>, Vec<u8>)> = pending_writes
+                                    .iter()
+                                    .map(|pe| (Arc::clone(&pe.event), pe.raw.as_bytes().to_vec()))
+                                    .collect();
+                                let results = relay.writer.submit(batch).await;
+
+                                for (pe, result) in pending_writes.into_iter().zip(results) {
+                                    let reply = match result {
                                         WriteResult::Stored => {
                                             eprintln!("event stored kind={} id={}", pe.event.kind, pe.event_id);
                                             let _ = relay.broadcast_tx.send(Arc::new(BroadcastEvent {
                                                 event: pe.event,
                                                 raw: Arc::from(pe.raw),
                                             }));
-                                            sink.send(Message::Text(ok_msg(&pe.event_id, true, "").into())).await?;
+                                            ok_msg(&pe.event_id, true, "")
                                         }
-                                        WriteResult::Duplicate => {
-                                            sink.send(Message::Text(ok_msg(&pe.event_id, true, "duplicate:").into())).await?;
-                                        }
-                                        WriteResult::Error(e) => {
-                                            sink.send(Message::Text(ok_msg(&pe.event_id, false, &format!("error: {e}")).into())).await?;
-                                        }
-                                    }
-                                } else {
-                                    // Batch submit
-                                    let batch: Vec<(Arc<Event>, Vec<u8>)> = pending_writes
-                                        .iter()
-                                        .map(|pe| (Arc::clone(&pe.event), pe.raw.as_bytes().to_vec()))
-                                        .collect();
-
-                                    let results = relay.writer.submit_batch(batch).await;
-
-                                    for (pe, result) in pending_writes.into_iter().zip(results) {
-                                        match result {
-                                            WriteResult::Stored => {
-                                                eprintln!("event stored kind={} id={}", pe.event.kind, pe.event_id);
-                                                let _ = relay.broadcast_tx.send(Arc::new(BroadcastEvent {
-                                                    event: pe.event,
-                                                    raw: Arc::from(pe.raw),
-                                                }));
-                                                sink.feed(Message::Text(ok_msg(&pe.event_id, true, "").into())).await?;
-                                            }
-                                            WriteResult::Duplicate => {
-                                                sink.feed(Message::Text(ok_msg(&pe.event_id, true, "duplicate:").into())).await?;
-                                            }
-                                            WriteResult::Error(e) => {
-                                                sink.feed(Message::Text(ok_msg(&pe.event_id, false, &format!("error: {e}")).into())).await?;
-                                            }
-                                        }
-                                    }
-                                    sink.flush().await?;
+                                        WriteResult::Duplicate => ok_msg(&pe.event_id, true, "duplicate:"),
+                                        WriteResult::Error(e) => ok_msg(&pe.event_id, false, &format!("error: {e}")),
+                                    };
+                                    sink.feed(Message::Text(reply.into())).await?;
                                 }
+                                sink.flush().await?;
 
                                 if stream_ended {
                                     break;
@@ -551,7 +597,17 @@ fn is_normal_close(e: &tungstenite::Error) -> bool {
 }
 
 fn handle_client_message(text: &str, relay: &Relay, state: &mut ConnectionState) -> HandleResult {
-    let parts: Vec<&serde_json::value::RawValue> = match serde_json::from_str(text) {
+    let parts: Result<Vec<&RawValue>, _> = serde_json::from_str(text);
+
+    // Charged before any work, including for messages that turn out to be invalid.
+    if let Err(wait) = state
+        .message_bucket
+        .take(&relay.message_rate, Instant::now())
+    {
+        return message_rate_limited(parts.as_deref().unwrap_or_default(), wait, relay, state);
+    }
+
+    let parts = match parts {
         Ok(p) => p,
         Err(_) => return HandleResult::Immediate(vec![notice("invalid JSON")]),
     };
@@ -574,6 +630,77 @@ fn handle_client_message(text: &str, relay: &Relay, state: &mut ConnectionState)
     }
 }
 
+#[derive(Deserialize)]
+struct EventId {
+    id: String,
+}
+
+/// Rejects in the shape the client is waiting for: OK for EVENT, CLOSED for REQ.
+fn message_rate_limited(
+    parts: &[&RawValue],
+    wait: Duration,
+    relay: &Relay,
+    state: &mut ConnectionState,
+) -> HandleResult {
+    relay.rejections.messages.fetch_add(1, Ordering::Relaxed);
+
+    let disconnect = state.record_violation(relay);
+    let reason = if disconnect {
+        "rate-limited: too many violations, disconnecting".to_string()
+    } else {
+        format!(
+            "rate-limited: too many messages, retry in {}s",
+            retry_secs(wait)
+        )
+    };
+
+    let msg_type: Option<String> = parts
+        .first()
+        .and_then(|p| serde_json::from_str(p.get()).ok());
+    let second = parts.get(1).map(|p| p.get()).unwrap_or("null");
+    let reply = match msg_type.as_deref() {
+        Some("EVENT") => {
+            let id = serde_json::from_str::<EventId>(second)
+                .map(|e| e.id)
+                .unwrap_or_default();
+            ok_msg(&id, false, &reason)
+        }
+        Some("REQ") => {
+            let sub_id: String = serde_json::from_str(second).unwrap_or_default();
+            // The client treats CLOSED as the end of this subscription, so end it here too.
+            state.subscriptions.remove(&sub_id);
+            closed_msg(&sub_id, &reason)
+        }
+        _ => notice(&reason),
+    };
+
+    if disconnect {
+        HandleResult::Disconnect(reply)
+    } else {
+        HandleResult::Immediate(vec![reply])
+    }
+}
+
+fn event_rate_limited(
+    event_id: &str,
+    reason: &str,
+    relay: &Relay,
+    state: &mut ConnectionState,
+) -> HandleResult {
+    relay.rejections.events.fetch_add(1, Ordering::Relaxed);
+    if state.record_violation(relay) {
+        let reply = ok_msg(
+            event_id,
+            false,
+            "rate-limited: too many violations, disconnecting",
+        );
+        return HandleResult::Disconnect(reply);
+    }
+    let reply = ok_msg(event_id, false, &format!("rate-limited: {reason}"));
+    HandleResult::Immediate(vec![reply])
+}
+
+/// Checks run cheapest first. The signature check is the most expensive, so it runs last.
 fn handle_event(
     parts: &[&serde_json::value::RawValue],
     relay: &Relay,
@@ -599,13 +726,13 @@ fn handle_event(
         )]);
     }
 
-    // Check suspension before expensive sig verify (read-only, safe with unverified pubkey)
-    if relay.is_suspended(&event.pubkey) {
-        return HandleResult::Immediate(vec![ok_msg(
-            &event_id,
-            false,
-            "rate-limited: pubkey suspended",
-        )]);
+    let sender = relay.sender_key(&event.pubkey, state.ip);
+
+    // This pubkey isn't authenticated yet, but the lookup only reads, so a forged
+    // pubkey can't cause harm here.
+    if let Some(remaining) = relay.suspension_remaining(&sender) {
+        let reason = format!("suspended, retry in {}s", retry_secs(remaining));
+        return event_rate_limited(&event_id, &reason, relay, state);
     }
 
     if let Err(e) = event.validate(
@@ -616,11 +743,16 @@ fn handle_event(
     }
 
     if is_protected(&event.tags) && !state.authed_pubkeys.contains(&event.pubkey) {
-        return HandleResult::Immediate(vec![ok_msg(
+        let reply = ok_msg(
             &event_id,
             false,
             "auth-required: protected event requires authentication",
-        )]);
+        );
+        // With auth off, no challenge was sent on connect, so send one now.
+        if relay.config.require_auth {
+            return HandleResult::Immediate(vec![reply]);
+        }
+        return HandleResult::Immediate(vec![auth_challenge_msg(&state.challenge), reply]);
     }
 
     if relay.config.require_auth {
@@ -650,20 +782,16 @@ fn handle_event(
         }
     }
 
-    if !relay.check_rate_limit(&event.pubkey) {
-        relay.record_abuse(&event.pubkey);
-        if state.record_violation(relay) {
-            return HandleResult::Disconnect(ok_msg(
-                &event_id,
-                false,
-                "rate-limited: too many violations, disconnecting",
-            ));
-        }
-        return HandleResult::Immediate(vec![ok_msg(
-            &event_id,
-            false,
-            "rate-limited: try again later",
-        )]);
+    // OK to run before the signature check: the sender is either a pubkey this
+    // connection proved with AUTH or the connection's IP, never a claimed pubkey.
+    if let Err(wait) = relay.take_write_token(&sender) {
+        relay.record_abuse(&sender);
+        let reason = format!("slow down, retry in {}s", retry_secs(wait));
+        return event_rate_limited(&event_id, &reason, relay, state);
+    }
+
+    if let Err(e) = event.verify_identity() {
+        return HandleResult::Immediate(vec![ok_msg(&event_id, false, &e.to_string())]);
     }
 
     if is_ephemeral(event.kind) {
@@ -724,10 +852,6 @@ fn validate_auth_event(event: &Event, challenge: &str, relay: &Relay) -> Result<
         return Err("auth event must be kind 22242".into());
     }
 
-    if let Err(e) = event.verify_identity() {
-        return Err(format!("invalid: {e}"));
-    }
-
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -758,6 +882,11 @@ fn validate_auth_event(event: &Event, challenge: &str, relay: &Relay) -> Result<
     });
     if !relay_ok {
         return Err("relay tag missing or mismatch".into());
+    }
+
+    // Last, so AUTH messages with garbage signatures fail on the cheap checks first.
+    if let Err(e) = event.verify_identity() {
+        return Err(format!("invalid: {e}"));
     }
 
     Ok(())
@@ -862,6 +991,10 @@ fn handle_close(
     vec![closed_msg(&sub_id, "")]
 }
 
+fn auth_challenge_msg(challenge: &str) -> String {
+    serde_json::to_string(&("AUTH", challenge)).unwrap()
+}
+
 fn notice(msg: &str) -> String {
     serde_json::to_string(&("NOTICE", msg)).unwrap()
 }
@@ -872,4 +1005,92 @@ fn ok_msg(id: &str, success: bool, msg: &str) -> String {
 
 fn closed_msg(sub_id: &str, msg: &str) -> String {
     serde_json::to_string(&("CLOSED", sub_id, msg)).unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer() -> SocketAddr {
+        "127.0.0.1:5555".parse().unwrap()
+    }
+
+    fn headers(pairs: &[(&'static str, &'static str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs {
+            map.append(*k, v.parse().unwrap());
+        }
+        map
+    }
+
+    fn ip(s: &str) -> IpAddr {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn client_ip_uses_peer_without_header_setting() {
+        let h = headers(&[("x-forwarded-for", "203.0.113.9")]);
+        assert_eq!(client_ip(&h, peer(), None), ip("127.0.0.1"));
+    }
+
+    #[test]
+    fn client_ip_takes_rightmost_forwarded_entry() {
+        let h = headers(&[("x-forwarded-for", "1.1.1.1, 2.2.2.2 , 203.0.113.9")]);
+        assert_eq!(
+            client_ip(&h, peer(), Some("x-forwarded-for")),
+            ip("203.0.113.9")
+        );
+        let h = headers(&[
+            ("x-forwarded-for", "1.1.1.1"),
+            ("x-forwarded-for", "9.9.9.9"),
+        ]);
+        assert_eq!(
+            client_ip(&h, peer(), Some("x-forwarded-for")),
+            ip("9.9.9.9")
+        );
+    }
+
+    #[test]
+    fn client_ip_single_value_headers() {
+        let h = headers(&[("cf-connecting-ip", "2001:db8::1")]);
+        assert_eq!(
+            client_ip(&h, peer(), Some("cf-connecting-ip")),
+            ip("2001:db8::1")
+        );
+        let h = headers(&[("x-real-ip", "198.51.100.4:4433")]);
+        assert_eq!(client_ip(&h, peer(), Some("x-real-ip")), ip("198.51.100.4"));
+        let h = headers(&[("x-real-ip", "::ffff:198.51.100.4")]);
+        assert_eq!(client_ip(&h, peer(), Some("x-real-ip")), ip("198.51.100.4"));
+    }
+
+    #[test]
+    fn client_ip_falls_back_to_peer() {
+        let h = headers(&[]);
+        assert_eq!(
+            client_ip(&h, peer(), Some("x-forwarded-for")),
+            ip("127.0.0.1")
+        );
+        let h = headers(&[("x-forwarded-for", "not-an-ip")]);
+        assert_eq!(
+            client_ip(&h, peer(), Some("x-forwarded-for")),
+            ip("127.0.0.1")
+        );
+    }
+
+    #[test]
+    fn rate_limit_ip_groups_ipv6_by_64() {
+        assert_eq!(rate_limit_ip(ip("203.0.113.9")), ip("203.0.113.9"));
+        assert_eq!(
+            rate_limit_ip(ip("2001:db8:1:2:aaaa:bbbb:cccc:dddd")),
+            ip("2001:db8:1:2::")
+        );
+        assert_eq!(rate_limit_ip(ip("::1")), ip("::1"));
+    }
+
+    #[test]
+    fn retry_secs_rounds_up() {
+        assert_eq!(retry_secs(Duration::from_millis(1)), 1);
+        assert_eq!(retry_secs(Duration::from_millis(2100)), 3);
+        assert_eq!(retry_secs(Duration::ZERO), 1);
+    }
 }

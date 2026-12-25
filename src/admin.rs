@@ -100,13 +100,21 @@ pub fn handle_snapshot(
         .into_iter()
         .map(|a| {
             serde_json::json!({
-                "pubkey": a.pubkey,
+                "key_type": a.key_type,
+                "id": a.id,
                 "violations": a.violations,
                 "suspended": a.suspended,
                 "suspend_remaining_secs": a.suspend_remaining_secs,
             })
         })
         .collect();
+
+    let rejected = relay.rejections.counts();
+    let rate_limits = serde_json::json!({
+        "rejected_connections": rejected.connections,
+        "rejected_messages": rejected.messages,
+        "rejected_events": rejected.events,
+    });
 
     let response = serde_json::json!({
         "whitelisted_pubkeys": whitelisted_pubkeys,
@@ -117,6 +125,7 @@ pub fn handle_snapshot(
         "kind_1_events": kind_1_events,
         "kind_5_deletions": kind_5_deletions,
         "abuse": abuse,
+        "rate_limits": rate_limits,
     });
 
     serde_json::to_string(&response).map_err(|e| (500, format!(r#"{{"error":"{e}"}}"#)))

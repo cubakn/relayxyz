@@ -8,6 +8,7 @@ use unicode_segmentation::UnicodeSegmentation;
 use crate::error::RelayError;
 
 const MAX_DM_CONTENT_BYTES: usize = 6144;
+const MAX_TAG_VALUE_BYTES: usize = 1024;
 const MAX_FUTURE_SECONDS: u64 = 600;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -22,6 +23,7 @@ pub struct Event {
 }
 
 impl Event {
+    /// Policy checks only. The id and signature are checked by `verify_identity`.
     pub fn validate(
         &self,
         allowed_kinds: &[u32],
@@ -70,8 +72,15 @@ impl Event {
                 "created_at too far in the future".into(),
             ));
         }
-        if !is_ephemeral(self.kind) && is_expired(&self.tags, now) {
-            return Err(RelayError::Rejected("event expired".into()));
+        if !is_ephemeral(self.kind)
+            && self
+                .tags
+                .iter()
+                .any(|t| t.first().is_some_and(|n| n == "expiration"))
+        {
+            return Err(RelayError::Rejected(
+                "expiration tags (NIP-40) are not supported".into(),
+            ));
         }
         if self.kind == 4 && self.content.len() > MAX_DM_CONTENT_BYTES {
             return Err(RelayError::Rejected(format!(
@@ -79,11 +88,15 @@ impl Event {
                 MAX_DM_CONTENT_BYTES
             )));
         }
-        if self.id.len() != 64 || self.pubkey.len() != 64 || self.sig.len() != 128 {
-            return Err(RelayError::InvalidEvent("bad field length".into()));
+        if self
+            .tags
+            .iter()
+            .any(|t| is_indexable_tag(t) && t[1].len() > MAX_TAG_VALUE_BYTES)
+        {
+            return Err(RelayError::Rejected(format!(
+                "tag value exceeds {MAX_TAG_VALUE_BYTES} bytes"
+            )));
         }
-        self.verify_id()?;
-        self.verify_sig()?;
         Ok(())
     }
 
@@ -128,18 +141,16 @@ impl Event {
     }
 }
 
+pub fn is_indexable_tag(tag: &[String]) -> bool {
+    tag.len() >= 2 && tag[0].len() == 1 && tag[0].as_bytes()[0].is_ascii_alphabetic()
+}
+
 pub fn is_replaceable(kind: u32) -> bool {
     kind == 0 || kind == 3 || (10000..=19999).contains(&kind)
 }
 
 pub fn is_ephemeral(kind: u32) -> bool {
     (20000..=29999).contains(&kind)
-}
-
-pub fn is_expired(tags: &[Vec<String>], now: u64) -> bool {
-    tags.iter().any(|tag| {
-        tag.len() >= 2 && tag[0] == "expiration" && tag[1].parse::<u64>().is_ok_and(|ts| now >= ts)
-    })
 }
 
 pub fn is_protected(tags: &[Vec<String>]) -> bool {

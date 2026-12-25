@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,23 +14,12 @@ pub enum WriteResult {
 }
 
 struct WriteRequest {
-    event: Arc<Event>,
-    raw_json: Vec<u8>,
-    response_tx: oneshot::Sender<WriteResult>,
-}
-
-struct BatchWriteRequest {
     events: Vec<(Arc<Event>, Vec<u8>)>,
     response_tx: oneshot::Sender<Vec<WriteResult>>,
 }
 
-enum WriterMessage {
-    Single(WriteRequest),
-    Batch(BatchWriteRequest),
-}
-
 pub struct BatchWriter {
-    tx: mpsc::Sender<WriterMessage>,
+    tx: mpsc::Sender<WriteRequest>,
 }
 
 impl BatchWriter {
@@ -40,33 +29,14 @@ impl BatchWriter {
         Self { tx }
     }
 
-    pub async fn submit(&self, event: Arc<Event>, raw_json: Vec<u8>) -> WriteResult {
+    pub async fn submit(&self, events: Vec<(Arc<Event>, Vec<u8>)>) -> Vec<WriteResult> {
+        let count = events.len();
         let (response_tx, response_rx) = oneshot::channel();
         let request = WriteRequest {
-            event,
-            raw_json,
-            response_tx,
-        };
-        if self.tx.send(WriterMessage::Single(request)).await.is_err() {
-            return WriteResult::Error("writer shutdown".into());
-        }
-        match response_rx.await {
-            Ok(result) => result,
-            Err(_) => WriteResult::Error("writer dropped".into()),
-        }
-    }
-
-    pub async fn submit_batch(&self, events: Vec<(Arc<Event>, Vec<u8>)>) -> Vec<WriteResult> {
-        if events.is_empty() {
-            return Vec::new();
-        }
-        let (response_tx, response_rx) = oneshot::channel();
-        let request = BatchWriteRequest {
             events,
             response_tx,
         };
-        let count = request.events.len();
-        if self.tx.send(WriterMessage::Batch(request)).await.is_err() {
+        if self.tx.send(request).await.is_err() {
             return (0..count)
                 .map(|_| WriteResult::Error("writer shutdown".into()))
                 .collect();
@@ -80,72 +50,42 @@ impl BatchWriter {
     }
 }
 
-// Tracks where each entry came from so we can route results back
-enum EntryOrigin {
-    Single(oneshot::Sender<WriteResult>),
-    BatchItem { batch_idx: usize },
-}
-
 struct InternalEntry {
     event: Arc<Event>,
     raw_json: Vec<u8>,
-    origin: EntryOrigin,
-}
-
-// Tracks batch response channels and how many items each batch contributed
-struct BatchResponseSlot {
-    tx: oneshot::Sender<Vec<WriteResult>>,
-    count: usize,
+    request_idx: usize,
 }
 
 async fn writer_loop(
     db: Arc<Db>,
-    mut rx: mpsc::Receiver<WriterMessage>,
+    mut rx: mpsc::Receiver<WriteRequest>,
     batch_size: usize,
     batch_timeout: Duration,
 ) {
     loop {
-        let first = match rx.recv().await {
-            Some(msg) => msg,
-            None => break,
+        let Some(first) = rx.recv().await else {
+            break;
         };
 
         let mut entries: Vec<InternalEntry> = Vec::new();
-        let mut batch_slots: Vec<BatchResponseSlot> = Vec::new();
+        let mut responders: Vec<oneshot::Sender<Vec<WriteResult>>> = Vec::new();
+        add_request(first, &mut entries, &mut responders);
 
-        // Flatten the first message
-        flatten_message(first, &mut entries, &mut batch_slots);
-
-        // Collect more messages up to batch_size or timeout
         let deadline = tokio::time::Instant::now() + batch_timeout;
         while entries.len() < batch_size {
             match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(msg)) => {
-                    flatten_message(msg, &mut entries, &mut batch_slots);
-                    if entries.len() >= batch_size {
-                        break;
-                    }
-                }
+                Ok(Some(request)) => add_request(request, &mut entries, &mut responders),
                 _ => break,
             }
         }
 
-        // Pre-process: deduplicate by event ID within batch
-        let mut seen_ids: HashMap<String, usize> = HashMap::new();
-        let mut skip = vec![false; entries.len()];
+        let mut seen_ids = HashSet::new();
+        let mut skip: Vec<bool> = entries
+            .iter()
+            .map(|entry| !seen_ids.insert(entry.event.id.as_str()))
+            .collect();
 
-        for i in 0..entries.len() {
-            match seen_ids.entry(entries[i].event.id.clone()) {
-                std::collections::hash_map::Entry::Occupied(_) => {
-                    skip[i] = true;
-                }
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(i);
-                }
-            }
-        }
-
-        // Pre-process: resolve intra-batch replaceable conflicts
+        // Only the newest replaceable event per (pubkey, kind) in the batch is written.
         let mut best_replaceable: HashMap<(String, u32), usize> = HashMap::new();
         for i in 0..entries.len() {
             if skip[i] {
@@ -174,7 +114,6 @@ async fn writer_loop(
             }
         }
 
-        // Collect non-skipped events for batch write (take raw_json to avoid cloning)
         let write_batch: Vec<(Arc<Event>, Vec<u8>)> = entries
             .iter_mut()
             .enumerate()
@@ -187,85 +126,51 @@ async fn writer_loop(
             })
             .collect();
 
-        // Build per-entry results
-        let mut results: Vec<Option<WriteResult>> = Vec::with_capacity(entries.len());
-
-        match db.write_event_batch(&write_batch) {
+        let results: Vec<WriteResult> = match db.write_event_batch(&write_batch) {
             Ok(outcomes) => {
-                let mut outcome_iter = outcomes.into_iter();
-                for skipped in skip.iter().take(entries.len()) {
-                    let result = if *skipped {
-                        WriteResult::Duplicate
-                    } else {
-                        let stored = outcome_iter.next().unwrap_or(false);
-                        if stored {
+                let mut stored = outcomes.into_iter();
+                skip.iter()
+                    .map(|&skipped| {
+                        if !skipped && stored.next().unwrap_or(false) {
                             WriteResult::Stored
                         } else {
                             WriteResult::Duplicate
                         }
-                    };
-                    results.push(Some(result));
-                }
+                    })
+                    .collect()
             }
             Err(e) => {
                 let msg = e.to_string();
-                for _ in 0..entries.len() {
-                    results.push(Some(WriteResult::Error(msg.clone())));
-                }
+                entries
+                    .iter()
+                    .map(|_| WriteResult::Error(msg.clone()))
+                    .collect()
             }
+        };
+
+        let mut per_request: Vec<Vec<WriteResult>> =
+            responders.iter().map(|_| Vec::new()).collect();
+        for (entry, result) in entries.iter().zip(results) {
+            per_request[entry.request_idx].push(result);
         }
-
-        // Distribute results back through response channels
-        let mut batch_results: Vec<Vec<WriteResult>> = batch_slots
-            .iter()
-            .map(|slot| Vec::with_capacity(slot.count))
-            .collect();
-
-        for (i, entry) in entries.into_iter().enumerate() {
-            let result = results[i].take().unwrap();
-            match entry.origin {
-                EntryOrigin::Single(tx) => {
-                    let _ = tx.send(result);
-                }
-                EntryOrigin::BatchItem { batch_idx, .. } => {
-                    batch_results[batch_idx].push(result);
-                }
-            }
-        }
-
-        for (slot, results) in batch_slots.into_iter().zip(batch_results) {
-            let _ = slot.tx.send(results);
+        for (tx, results) in responders.into_iter().zip(per_request) {
+            let _ = tx.send(results);
         }
     }
 }
 
-fn flatten_message(
-    msg: WriterMessage,
+fn add_request(
+    request: WriteRequest,
     entries: &mut Vec<InternalEntry>,
-    batch_slots: &mut Vec<BatchResponseSlot>,
+    responders: &mut Vec<oneshot::Sender<Vec<WriteResult>>>,
 ) {
-    match msg {
-        WriterMessage::Single(req) => {
-            entries.push(InternalEntry {
-                event: req.event,
-                raw_json: req.raw_json,
-                origin: EntryOrigin::Single(req.response_tx),
-            });
-        }
-        WriterMessage::Batch(req) => {
-            let batch_idx = batch_slots.len();
-            let count = req.events.len();
-            batch_slots.push(BatchResponseSlot {
-                tx: req.response_tx,
-                count,
-            });
-            for (event, raw_json) in req.events {
-                entries.push(InternalEntry {
-                    event,
-                    raw_json,
-                    origin: EntryOrigin::BatchItem { batch_idx },
-                });
-            }
-        }
+    let request_idx = responders.len();
+    responders.push(request.response_tx);
+    for (event, raw_json) in request.events {
+        entries.push(InternalEntry {
+            event,
+            raw_json,
+            request_idx,
+        });
     }
 }

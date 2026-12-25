@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::str::FromStr;
 
 pub struct Config {
     pub bind: SocketAddr,
@@ -16,7 +17,13 @@ pub struct Config {
     pub max_message_length: usize,
     pub default_query_limit: u32,
     pub icon_url: String,
-    pub min_event_interval_ms: u64,
+    pub real_ip_header: Option<String>,
+    pub max_connections_per_ip: u32,
+    pub connections_per_minute: u32,
+    pub messages_per_second: u32,
+    pub event_burst: u32,
+    pub events_per_minute: u32,
+    pub events_per_day: u32,
     pub abuse_strike_limit: u32,
     pub abuse_strike_window_secs: u64,
     pub abuse_suspend_secs: u64,
@@ -32,10 +39,7 @@ impl Config {
             .expect("invalid RELAY_BIND address");
         let db_path = std::env::var("RELAY_DB_PATH").unwrap_or_else(|_| "relay.redb".into());
         let admin_key = std::env::var("RELAY_ADMIN_KEY").ok();
-        let require_auth = std::env::var("RELAY_REQUIRE_AUTH")
-            .unwrap_or_else(|_| "false".into())
-            .parse()
-            .expect("RELAY_REQUIRE_AUTH must be true or false");
+        let require_auth: bool = env_parse("RELAY_REQUIRE_AUTH", false);
         let relay_url = std::env::var("RELAY_URL").ok();
         if require_auth && admin_key.is_none() {
             panic!("RELAY_ADMIN_KEY is required when RELAY_REQUIRE_AUTH=true");
@@ -56,7 +60,7 @@ impl Config {
         let contact = std::env::var("RELAY_CONTACT").unwrap_or_default();
 
         let allowed_kinds: Vec<u32> = std::env::var("RELAY_ALLOWED_KINDS")
-            .unwrap_or_else(|_| "0,1,2,3,4,5,6,7,16,1111,9735,10000,10001,10002".into())
+            .unwrap_or_else(|_| "0,1,3,4,5,6,7,16,1111,9735,10000,10001,10002".into())
             .split(',')
             .map(|s| {
                 s.trim()
@@ -69,43 +73,32 @@ impl Config {
             "RELAY_ALLOWED_KINDS must not be empty"
         );
 
-        let max_content_graphemes: usize = std::env::var("RELAY_MAX_CONTENT_GRAPHEMES")
-            .unwrap_or_else(|_| "280".into())
-            .parse()
-            .expect("invalid RELAY_MAX_CONTENT_GRAPHEMES");
-        let max_subscriptions: usize = std::env::var("RELAY_MAX_SUBSCRIPTIONS")
-            .unwrap_or_else(|_| "20".into())
-            .parse()
-            .expect("invalid RELAY_MAX_SUBSCRIPTIONS");
-        let max_message_length: usize = std::env::var("RELAY_MAX_MESSAGE_LENGTH")
-            .unwrap_or_else(|_| "65536".into())
-            .parse()
-            .expect("invalid RELAY_MAX_MESSAGE_LENGTH");
-        let default_query_limit: u32 = std::env::var("RELAY_DEFAULT_QUERY_LIMIT")
-            .unwrap_or_else(|_| "500".into())
-            .parse()
-            .expect("invalid RELAY_DEFAULT_QUERY_LIMIT");
+        let max_content_graphemes: usize = env_parse("RELAY_MAX_CONTENT_GRAPHEMES", 280);
+        let max_subscriptions: usize = env_parse("RELAY_MAX_SUBSCRIPTIONS", 20);
+        let max_message_length: usize = env_parse("RELAY_MAX_MESSAGE_LENGTH", 524288);
+        let default_query_limit: u32 = env_parse("RELAY_DEFAULT_QUERY_LIMIT", 500);
 
         let icon_url = std::env::var("RELAY_ICON_URL")
             .unwrap_or_else(|_| "http://localhost:7777/public/logo".into());
 
-        let min_event_interval_ms: u64 = std::env::var("RELAY_MIN_EVENT_INTERVAL_MS")
-            .unwrap_or_else(|_| "1000".into())
-            .parse()
-            .expect("invalid RELAY_MIN_EVENT_INTERVAL_MS");
+        let real_ip_header = std::env::var("RELAY_REAL_IP_HEADER")
+            .ok()
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty());
+        if let Some(h) = &real_ip_header {
+            hyper::header::HeaderName::from_bytes(h.as_bytes())
+                .expect("RELAY_REAL_IP_HEADER must be a valid HTTP header name");
+        }
+        let max_connections_per_ip: u32 = env_parse("RELAY_MAX_CONNECTIONS_PER_IP", 20);
+        let connections_per_minute: u32 = env_parse("RELAY_CONNECTIONS_PER_MINUTE", 30);
+        let messages_per_second: u32 = env_parse("RELAY_MESSAGES_PER_SECOND", 10);
+        let event_burst: u32 = env_parse("RELAY_EVENT_BURST", 20);
+        let events_per_minute: u32 = env_parse("RELAY_EVENTS_PER_MINUTE", 20);
+        let events_per_day: u32 = env_parse("RELAY_EVENTS_PER_DAY", 1000);
 
-        let abuse_strike_limit: u32 = std::env::var("RELAY_ABUSE_STRIKE_LIMIT")
-            .unwrap_or_else(|_| "10".into())
-            .parse()
-            .expect("invalid RELAY_ABUSE_STRIKE_LIMIT");
-        let abuse_strike_window_secs: u64 = std::env::var("RELAY_ABUSE_STRIKE_WINDOW_SECS")
-            .unwrap_or_else(|_| "60".into())
-            .parse()
-            .expect("invalid RELAY_ABUSE_STRIKE_WINDOW_SECS");
-        let abuse_suspend_secs: u64 = std::env::var("RELAY_ABUSE_SUSPEND_SECS")
-            .unwrap_or_else(|_| "300".into())
-            .parse()
-            .expect("invalid RELAY_ABUSE_SUSPEND_SECS");
+        let abuse_strike_limit: u32 = env_parse("RELAY_ABUSE_STRIKE_LIMIT", 10);
+        let abuse_strike_window_secs: u64 = env_parse("RELAY_ABUSE_STRIKE_WINDOW_SECS", 60);
+        let abuse_suspend_secs: u64 = env_parse("RELAY_ABUSE_SUSPEND_SECS", 300);
 
         let payments_url = std::env::var("RELAY_PAYMENTS_URL").ok();
         let admission_fee_msats: Option<u64> = std::env::var("RELAY_ADMISSION_FEE_MSATS")
@@ -128,12 +121,28 @@ impl Config {
             max_message_length,
             default_query_limit,
             icon_url,
-            min_event_interval_ms,
+            real_ip_header,
+            max_connections_per_ip,
+            connections_per_minute,
+            messages_per_second,
+            event_burst,
+            events_per_minute,
+            events_per_day,
             abuse_strike_limit,
             abuse_strike_window_secs,
             abuse_suspend_secs,
             payments_url,
             admission_fee_msats,
         }
+    }
+}
+
+fn env_parse<T: FromStr>(name: &str, default: T) -> T {
+    match std::env::var(name) {
+        Ok(v) => v
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("invalid {name}: {v:?}")),
+        Err(_) => default,
     }
 }

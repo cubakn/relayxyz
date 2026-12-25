@@ -112,7 +112,6 @@ hr{{border:none;border-top:1px solid rgba(250,250,250,.08);margin:1.5rem 0}}
 <a class="nip" href="{nip}11.md"><b>11</b> info</a>
 <a class="nip" href="{nip}22.md"><b>22</b> comment</a>
 <a class="nip" href="{nip}25.md"><b>25</b> react</a>
-<a class="nip" href="{nip}40.md"><b>40</b> expiry</a>
 <a class="nip" href="{nip}42.md"><b>42</b> auth</a>
 <a class="nip" href="{nip}70.md"><b>70</b> protect</a>
 </div>
@@ -124,7 +123,7 @@ hr{{border:none;border-top:1px solid rgba(250,250,250,.08);margin:1.5rem 0}}
 max message <b>{max_msg}</b> bytes<br>
 max subscriptions <b>{max_subs}</b><br>
 default query limit <b>{query_limit}</b><br>
-auth required <b>{auth_text}</b>
+{rate_limits}auth required <b>{auth_text}</b>
 </div>
 </div>
 {contact_html}
@@ -140,10 +139,47 @@ auth required <b>{auth_text}</b>
         max_msg = config.max_message_length,
         max_subs = config.max_subscriptions,
         query_limit = config.default_query_limit,
+        rate_limits = rate_limit_lines(config),
         auth_text = auth_text,
         contact_html = contact_html,
         version = version,
     )
+}
+
+fn rate_limit_lines(config: &Config) -> String {
+    let mut lines = String::new();
+
+    let mut events = Vec::new();
+    if config.event_burst > 0 && config.events_per_minute > 0 {
+        events.push(format!("<b>{}</b> burst", config.event_burst));
+        events.push(format!("<b>{}</b>/min", config.events_per_minute));
+    }
+    if config.events_per_day > 0 {
+        events.push(format!("<b>{}</b>/day", config.events_per_day));
+    }
+    if !events.is_empty() {
+        let per = if config.require_auth { "pubkey" } else { "IP" };
+        lines.push_str(&format!("events per {per} {}<br>\n", events.join(", ")));
+    }
+    if config.messages_per_second > 0 {
+        lines.push_str(&format!(
+            "messages per connection <b>{}</b>/s<br>\n",
+            config.messages_per_second
+        ));
+    }
+    if config.max_connections_per_ip > 0 {
+        lines.push_str(&format!(
+            "connections per IP <b>{}</b><br>\n",
+            config.max_connections_per_ip
+        ));
+    }
+    if config.connections_per_minute > 0 {
+        lines.push_str(&format!(
+            "new connections per IP <b>{}</b>/min<br>\n",
+            config.connections_per_minute
+        ));
+    }
+    lines
 }
 
 fn resolve_nip05(contact: &str) -> Option<String> {

@@ -8,9 +8,6 @@ pub enum RelayError {
     DbTransaction(Box<redb::TransactionError>),
     DbStorage(redb::StorageError),
     DbCommit(redb::CommitError),
-    Hyper(hyper::Error),
-    Http(hyper::http::Error),
-    Ws(Box<tungstenite::Error>),
     Hex(hex::FromHexError),
     InvalidEvent(String),
     Rejected(String),
@@ -25,9 +22,6 @@ impl fmt::Display for RelayError {
             Self::DbTransaction(e) => write!(f, "db transaction: {e}"),
             Self::DbStorage(e) => write!(f, "db storage: {e}"),
             Self::DbCommit(e) => write!(f, "db commit: {e}"),
-            Self::Hyper(e) => write!(f, "hyper: {e}"),
-            Self::Http(e) => write!(f, "http: {e}"),
-            Self::Ws(e) => write!(f, "ws: {e}"),
             Self::Hex(e) => write!(f, "hex: {e}"),
             Self::InvalidEvent(msg) => write!(f, "invalid event: {msg}"),
             Self::Rejected(msg) => write!(f, "rejected: {msg}"),
@@ -65,21 +59,6 @@ impl From<redb::StorageError> for RelayError {
 impl From<redb::CommitError> for RelayError {
     fn from(e: redb::CommitError) -> Self {
         Self::DbCommit(e)
-    }
-}
-impl From<hyper::Error> for RelayError {
-    fn from(e: hyper::Error) -> Self {
-        Self::Hyper(e)
-    }
-}
-impl From<hyper::http::Error> for RelayError {
-    fn from(e: hyper::http::Error) -> Self {
-        Self::Http(e)
-    }
-}
-impl From<tungstenite::Error> for RelayError {
-    fn from(e: tungstenite::Error) -> Self {
-        Self::Ws(Box::new(e))
     }
 }
 impl From<hex::FromHexError> for RelayError {
