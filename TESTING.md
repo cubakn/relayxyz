@@ -6,7 +6,7 @@
 cargo test
 ```
 
-58 integration tests covering auth, publishing, queries, replaceable events, deletion, tags, kind validation, rate limits, and edge cases. All run against an in-process relay with a temp database. Rate limiting is disabled in tests.
+59 integration tests covering auth, publishing, queries, replaceable events, deletion, tags, kind validation, rate limits, and edge cases. All run against an in-process relay with a temp database. Rate limiting is disabled in tests.
 
 ### Stress test
 

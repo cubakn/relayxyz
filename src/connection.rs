@@ -36,6 +36,7 @@ type WsUpgradeFut = std::pin::Pin<
 >;
 
 const MAX_AUTH_WINDOW: u64 = 600;
+const MAX_REQ_FILTERS: usize = 20;
 const MAX_DRAIN: usize = 64;
 
 struct ConnectionState {
@@ -916,6 +917,11 @@ fn handle_req(
     if subscriptions.len() >= relay.config.max_subscriptions && !subscriptions.contains_key(&sub_id)
     {
         return vec![closed_msg(&sub_id, "too many subscriptions")];
+    }
+
+    if parts.len() - 2 > MAX_REQ_FILTERS {
+        let reason = format!("invalid: too many filters (max {MAX_REQ_FILTERS})");
+        return vec![closed_msg(&sub_id, &reason)];
     }
 
     let mut filters = Vec::new();
