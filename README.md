@@ -29,7 +29,7 @@ Every setting has a sensible default. The only file you need to touch is `.env`.
 
 ## How it works
 
-Open writes by default. Set `RELAY_REQUIRE_AUTH=true` to make it invite-only: clients must pass NIP-42 auth on connect, and their pubkey must be whitelisted via the admin API to publish. Reads are always open.
+Open writes by default. Set `RELAY_REQUIRE_AUTH=true` to make it invite-only: clients must pass NIP-42 auth on connect, and their pubkey must be whitelisted via the admin API to publish. Reads are open, except DMs and gift wraps (kinds 4 and 1059): when `RELAY_URL` is set, those are served only to their author or a p-tagged recipient who has authenticated. Without `RELAY_URL` nobody can authenticate, so they stay readable by anyone.
 
 Here's how it works end-to-end, using [yggr.xyz](https://yggr.xyz) and [Damus](https://damus.io) as examples:
 
@@ -88,7 +88,7 @@ Environment variables, loaded from `.env` via [dotenvy](https://github.com/allan
 | `RELAY_URL` | *(none)* | Public-facing URL, e.g. `wss://relay.example.com` (required when auth is enabled). Must match the URL clients connect to |
 | `RELAY_ADMIN_KEY` | *(none)* | Bearer token for admin API (required when auth is enabled) |
 | `RELAY_ALLOWED_KINDS` | `0,1,3,4,5,6,7,16,1111,9735,10000,10001,10002` | Comma-separated event kinds |
-| `RELAY_MAX_CONTENT_GRAPHEMES` | `280` | Text note and repost content limit |
+| `RELAY_MAX_CONTENT_GRAPHEMES` | `280` | Text note and repost content limit. Valid `nostr:` links are not counted. Notes are also capped at 8 KB |
 | `RELAY_PAYMENTS_URL` | *(omitted)* | URL where users can pay for relay access (NIP-11) |
 | `RELAY_ADMISSION_FEE_MSATS` | *(omitted)* | One-time admission fee in millisatoshis (NIP-11) |
 
@@ -315,19 +315,23 @@ RELAY_REQUIRE_AUTH=false \
 
 | File | Purpose |
 |------|---------|
-| `main.rs` | Tokio server, accept loop, graceful shutdown (ctrl-c) |
-| `lib.rs` | Public module re-exports |
-| `config.rs` | Env-based config struct |
-| `relay.rs` | Shared state: DB, broadcast channel (cap 4096), NIP-11, connection counter, per-IP connection slots, write limiters, abuse tracking + suspension, rejection counters |
-| `limiter.rs` | Token bucket primitive (`Rate`, `Bucket`) and `KeyedLimiter` (one bucket per key, self-pruning) |
-| `writer.rs` | Batch write pipeline: collects events over 5ms windows into single redb transactions |
-| `connection.rs` | HTTP router + WebSocket handler, NIP-42 AUTH challenge/response, per-connection violation tracking |
-| `event.rs` | Nostr event struct, id/sig verification (schnorr/secp256k1), validation constants |
-| `subscription.rs` | NIP-01 filters with generic single-letter tag support, filter size cap |
-| `db.rs` | redb storage with indexes (events, idx_kind, idx_author, idx_tag, allowed_pubkeys) |
-| `admin.rs` | Bearer-token-protected add/remove pubkey endpoint (constant-time auth) |
-| `nip11.rs` | NIP-11 relay info document |
-| `error.rs` | Unified error enum with From impls |
+| `main.rs` | Startup, rate-limit summary log, shutdown on ctrl-c or SIGTERM |
+| `config.rs` | Env-based config |
+| `server.rs` | Accept loop, HTTP connection handling, header timeout |
+| `http.rs` | HTTP routes and WebSocket upgrade |
+| `client_ip.rs` | Client IP from the socket or proxy header |
+| `connection.rs` | WebSocket loop: batches pipelined events, delivers live events |
+| `message.rs` | EVENT, REQ, CLOSE and AUTH handling |
+| `reply.rs` | Relay-to-client message formatting |
+| `access.rs` | Who may read DMs |
+| `event.rs` | Event struct, policy checks, id and signature verification |
+| `subscription.rs` | NIP-01 filters |
+| `relay.rs` | Shared state: DB, broadcast channel, connection slots, write limiters, abuse tracking |
+| `limiter.rs` | Token buckets and strike counting |
+| `writer.rs` | Batches writes over 5ms windows into single redb transactions |
+| `db.rs` | redb storage, indexes, replacement and deletion |
+| `admin.rs` | Whitelist and snapshot endpoints |
+| `nip11.rs`, `homepage.rs`, `og.rs` | NIP-11 document (and the supported NIP list), homepage, Open Graph image |
 | `public/` | Static assets served over HTTP (`logo.png` at `GET /public/logo`) |
 
 ## Testing

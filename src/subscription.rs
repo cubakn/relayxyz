@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::de::{self, Deserializer, MapAccess, Visitor};
 
-use crate::event::Event;
+use crate::event::{Event, is_indexable_name};
 
 const MAX_FILTER_LIST: usize = 50;
 
@@ -16,6 +16,8 @@ pub struct Filter {
     pub until: Option<u64>,
     pub limit: Option<u32>,
     pub generic_tags: HashMap<String, Vec<String>>,
+    /// Set by a tag filter we can't index. Ignoring it would match every event instead.
+    pub never_match: bool,
 }
 
 impl<'de> Deserialize<'de> for Filter {
@@ -47,6 +49,7 @@ impl<'de> Visitor<'de> for FilterVisitor {
         let mut until = None;
         let mut limit = None;
         let mut generic_tags = HashMap::new();
+        let mut never_match = false;
 
         while let Some(key) = map.next_key::<String>()? {
             match key.as_str() {
@@ -56,17 +59,15 @@ impl<'de> Visitor<'de> for FilterVisitor {
                 "since" => since = Some(map.next_value()?),
                 "until" => until = Some(map.next_value()?),
                 "limit" => limit = Some(map.next_value()?),
-                k if k.starts_with('#')
-                    && k.len() == 2
-                    && k.as_bytes()[1].is_ascii_alphabetic() =>
-                {
-                    let tag_name = k[1..].to_string();
-                    let values: Vec<String> = map.next_value()?;
-                    generic_tags.insert(tag_name, values);
-                }
-                _ => {
-                    let _ = map.next_value::<de::IgnoredAny>()?;
-                }
+                _ => match key.strip_prefix('#') {
+                    Some(name) if is_indexable_name(name) => {
+                        generic_tags.insert(name.to_string(), map.next_value()?);
+                    }
+                    tag => {
+                        map.next_value::<de::IgnoredAny>()?;
+                        never_match |= tag.is_some();
+                    }
+                },
             }
         }
 
@@ -78,6 +79,7 @@ impl<'de> Visitor<'de> for FilterVisitor {
             until,
             limit,
             generic_tags,
+            never_match,
         })
     }
 }
@@ -97,49 +99,26 @@ impl Filter {
     }
 
     pub fn matches_event(&self, event: &Event) -> bool {
-        if let Some(ref ids) = self.ids
-            && !ids
-                .iter()
-                .any(|prefix| event.id.starts_with(prefix.as_str()))
-        {
-            return false;
-        }
-        if let Some(ref authors) = self.authors
-            && !authors
-                .iter()
-                .any(|prefix| event.pubkey.starts_with(prefix.as_str()))
-        {
-            return false;
-        }
-        if let Some(ref kinds) = self.kinds
-            && !kinds.contains(&event.kind)
-        {
-            return false;
-        }
-        if let Some(since) = self.since
-            && event.created_at < since
-        {
-            return false;
-        }
-        if let Some(until) = self.until
-            && event.created_at > until
-        {
-            return false;
-        }
-        for (tag_name, values) in &self.generic_tags {
-            if !event_has_tag(event, tag_name, values) {
-                return false;
-            }
-        }
-        true
+        !self.never_match
+            && matches_prefix(&self.ids, &event.id)
+            && matches_prefix(&self.authors, &event.pubkey)
+            && self.kinds.as_ref().is_none_or(|k| k.contains(&event.kind))
+            && self.since.is_none_or(|since| event.created_at >= since)
+            && self.until.is_none_or(|until| event.created_at <= until)
+            && self.generic_tags.iter().all(|(name, wanted)| {
+                event
+                    .tag_values(name)
+                    .any(|value| wanted.iter().any(|w| w == value))
+            })
     }
 }
 
-fn event_has_tag(event: &Event, tag_name: &str, values: &[String]) -> bool {
-    event
-        .tags
-        .iter()
-        .any(|tag| tag.len() >= 2 && tag[0] == tag_name && values.contains(&tag[1]))
+fn matches_prefix(prefixes: &Option<Vec<String>>, value: &str) -> bool {
+    prefixes.as_ref().is_none_or(|prefixes| {
+        prefixes
+            .iter()
+            .any(|p| !p.is_empty() && value.starts_with(p.as_str()))
+    })
 }
 
 pub struct Subscription {

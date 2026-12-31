@@ -1,25 +1,21 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 
+use crate::access::ReadAccess;
 use crate::config::Config;
 use crate::db::Db;
-use crate::event::Event;
-use crate::limiter::{KeyedLimiter, Rate};
+use crate::event::SerializedEvent;
+use crate::limiter::{KeyedLimiter, Rate, StrikeWindow};
 use crate::writer::BatchWriter;
 
-pub struct BroadcastEvent {
-    pub event: Arc<Event>,
-    pub raw: Arc<str>,
-}
-
-/// Who a write counts against. With auth on, the pubkey proven by AUTH. With auth
-/// off, keys are free to create, so the client IP.
+/// Who a write counts against. Keys are free to create, so with auth off it's the IP.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub enum SenderKey {
     Pubkey(String),
@@ -27,8 +23,7 @@ pub enum SenderKey {
 }
 
 struct AbuseRecord {
-    violations: u32,
-    first_violation: Instant,
+    strikes: StrikeWindow,
     suspended_until: Option<Instant>,
 }
 
@@ -39,6 +34,7 @@ struct AbuseRecords {
     prune_at: usize,
 }
 
+#[derive(Serialize)]
 pub struct AbuseSnapshot {
     pub key_type: &'static str,
     pub id: String,
@@ -97,12 +93,12 @@ impl Drop for ConnSlot {
 pub struct Relay {
     pub db: Arc<Db>,
     pub writer: BatchWriter,
-    pub broadcast_tx: broadcast::Sender<Arc<BroadcastEvent>>,
+    pub broadcast_tx: broadcast::Sender<Arc<SerializedEvent>>,
     pub config: Config,
     pub nip11: String,
     pub homepage: String,
     pub og_image: Vec<u8>,
-    pub ws_connections: AtomicUsize,
+    ws_connections: AtomicUsize,
     pub message_rate: Rate,
     pub rejections: Rejections,
     conns_per_ip: Arc<Mutex<HashMap<IpAddr, u32>>>,
@@ -128,9 +124,6 @@ impl Relay {
         let messages_per_second = config.messages_per_second;
         let connections_per_minute = config.connections_per_minute;
         let events_per_day = config.events_per_day;
-
-        let mut ip_salt = [0u8; 32];
-        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut ip_salt);
 
         Self {
             db,
@@ -162,7 +155,7 @@ impl Relay {
                 map: HashMap::new(),
                 prune_at: ABUSE_PRUNE_THRESHOLD,
             }),
-            ip_salt,
+            ip_salt: rand::random(),
             config,
         }
     }
@@ -196,6 +189,19 @@ impl Relay {
         })
     }
 
+    /// Without RELAY_URL nobody can authenticate, so restricting reads would hide DMs from everyone.
+    pub fn read_access<'a>(&self, authed_pubkeys: &'a HashSet<String>) -> ReadAccess<'a> {
+        if self.config.relay_url.is_some() {
+            ReadAccess::for_pubkeys(authed_pubkeys)
+        } else {
+            ReadAccess::unrestricted()
+        }
+    }
+
+    pub fn strike_window(&self) -> Duration {
+        Duration::from_secs(self.config.abuse_strike_window_secs)
+    }
+
     pub fn sender_key(&self, pubkey: &str, ip: IpAddr) -> SenderKey {
         if self.config.require_auth {
             SenderKey::Pubkey(pubkey.to_string())
@@ -212,39 +218,30 @@ impl Relay {
     }
 
     pub fn record_abuse(&self, sender: &SenderKey) {
-        let window = Duration::from_secs(self.config.abuse_strike_window_secs);
+        let window = self.strike_window();
         let now = Instant::now();
         let mut records = self.abuse_records.lock().unwrap();
 
         let record = records.map.entry(sender.clone()).or_insert(AbuseRecord {
-            violations: 0,
-            first_violation: now,
+            strikes: StrikeWindow::new(now),
             suspended_until: None,
         });
 
-        if now.duration_since(record.first_violation) > window {
-            record.violations = 0;
-            record.first_violation = now;
-        }
-
-        record.violations += 1;
-
-        if record.violations >= self.config.abuse_strike_limit {
+        let violations = record.strikes.strike(window, now);
+        if violations >= self.config.abuse_strike_limit {
             let suspend = Duration::from_secs(self.config.abuse_suspend_secs);
             record.suspended_until = Some(now + suspend);
             let (key_type, id) = self.public_id(sender);
             eprintln!(
-                "abuse: suspended {key_type}={} for {}s ({} violations)",
+                "abuse: suspended {key_type}={} for {}s ({violations} violations)",
                 &id[..16],
                 self.config.abuse_suspend_secs,
-                record.violations
             );
         }
 
         if records.map.len() > records.prune_at {
             records.map.retain(|_, r| {
-                r.suspended_until.is_some_and(|t| t > now)
-                    || now.duration_since(r.first_violation) <= window
+                r.suspended_until.is_some_and(|t| t > now) || !r.strikes.is_expired(window, now)
             });
             records.prune_at = ABUSE_PRUNE_THRESHOLD.max(records.map.len() * 2);
         }
@@ -272,7 +269,7 @@ impl Relay {
                 AbuseSnapshot {
                     key_type,
                     id,
-                    violations: r.violations,
+                    violations: r.strikes.count(),
                     suspended: !remaining.is_zero(),
                     suspend_remaining_secs: remaining.as_secs(),
                 }
@@ -280,8 +277,7 @@ impl Relay {
             .collect()
     }
 
-    /// Pubkeys are shown as-is. IPs are shown as a salted hash so the admin can
-    /// tell them apart without ever seeing the address.
+    /// IPs are shown as a salted hash, so the admin can tell them apart without seeing them.
     fn public_id(&self, sender: &SenderKey) -> (&'static str, String) {
         match sender {
             SenderKey::Pubkey(pubkey) => ("pubkey", pubkey.clone()),

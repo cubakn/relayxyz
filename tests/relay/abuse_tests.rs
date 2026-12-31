@@ -1,8 +1,6 @@
 use std::time::Duration;
 
-use futures_util::{SinkExt, StreamExt};
-use serde_json::Value;
-use tungstenite::Message;
+use serde_json::{Value, json};
 
 use crate::common::{self, TEST_RELAY_URL, keypair_from_hex, sign_auth_event, sign_event_at};
 
@@ -37,13 +35,8 @@ async fn test_abuse_disconnect_and_snapshot() {
     })
     .await;
 
-    let url = format!("ws://{}/", relay.addr);
-    let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-    let (mut sink, mut stream) = ws.split();
-
-    // Send strike_limit + 2 events rapidly (all will be rate-limited except the first)
-    let total = strike_limit + 2;
-    for i in 0..total {
+    let mut client = relay.connect().await;
+    for i in 0..strike_limit + 2 {
         let event = sign_event_at(
             ABUSER_SK,
             1,
@@ -51,31 +44,13 @@ async fn test_abuse_disconnect_and_snapshot() {
             vec![],
             1_000_000 + i as u64,
         );
-        let msg = serde_json::to_string(&("EVENT", &event)).unwrap();
-        sink.send(Message::Text(msg.into())).await.unwrap();
+        client.send_raw(&json!(["EVENT", event]).to_string()).await;
     }
+    let (replies, _) = client.collect_until_closed(Duration::from_secs(3)).await;
 
-    // Collect replies until stream ends or timeout
-    let mut replies = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    loop {
-        match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(Some(Ok(Message::Text(text)))) => {
-                if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                    replies.push(val);
-                }
-            }
-            Ok(Some(Ok(Message::Close(_)))) => break,
-            Ok(Some(Ok(_))) => continue,
-            _ => break,
-        }
-    }
-
-    // First event should succeed
     let first_ok = replies.iter().find(|r| r[0] == "OK" && r[2] == true);
     assert!(first_ok.is_some(), "first event should be accepted");
 
-    // Should have rate-limited replies
     let rate_limited: Vec<_> = replies
         .iter()
         .filter(|r| {
@@ -87,7 +62,6 @@ async fn test_abuse_disconnect_and_snapshot() {
         "should have rate-limited responses"
     );
 
-    // The last OK should be the disconnect message
     let disconnect_msg = replies.iter().rfind(|r| r[0] == "OK" && r[2] == false);
     assert!(
         disconnect_msg.is_some_and(|m| m[3].as_str().unwrap_or("").contains("disconnecting")),
@@ -120,26 +94,12 @@ async fn test_suspended_sender_rejected_before_sig_verify() {
     })
     .await;
 
-    // First connection: trigger suspension
-    {
-        let url = format!("ws://{}/", relay.addr);
-        let (ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
-        let (mut sink, mut stream) = ws.split();
-
-        for i in 0..6u32 {
-            let event = sign_event_at(ABUSER_SK, 1, &format!("x{i}"), vec![], 2_000_000 + i as u64);
-            let msg = serde_json::to_string(&("EVENT", &event)).unwrap();
-            sink.send(Message::Text(msg.into())).await.unwrap();
-        }
-
-        // Drain replies
-        loop {
-            match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
-                Ok(Some(Ok(Message::Text(_)))) => continue,
-                _ => break,
-            }
-        }
+    let mut first = relay.connect().await;
+    for i in 0..6u32 {
+        let event = sign_event_at(ABUSER_SK, 1, &format!("x{i}"), vec![], 2_000_000 + i as u64);
+        first.send_raw(&json!(["EVENT", event]).to_string()).await;
     }
+    first.collect_until_closed(Duration::from_secs(2)).await;
 
     // A broken signature still gets "suspended", so the signature was never checked.
     let mut client = relay.connect().await;

@@ -66,14 +66,14 @@ async fn stress_write_throughput() {
             while ok_count < EVENTS_PER_KEY {
                 match tokio::time::timeout(Duration::from_secs(30), stream.next()).await {
                     Ok(Some(Ok(Message::Text(text)))) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                            if val[0] == "OK" {
-                                ok_count += 1;
-                                if val[2] == true {
-                                    stored.fetch_add(1, Ordering::Relaxed);
-                                } else {
-                                    rejected.fetch_add(1, Ordering::Relaxed);
-                                }
+                        if let Ok(val) = serde_json::from_str::<Value>(&text)
+                            && val[0] == "OK"
+                        {
+                            ok_count += 1;
+                            if val[2] == true {
+                                stored.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                rejected.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
@@ -119,19 +119,16 @@ async fn stress_write_throughput() {
         sink.send(Message::Text(req.into())).await.unwrap();
 
         let mut count = 0usize;
-        loop {
-            match tokio::time::timeout(Duration::from_secs(5), stream.next()).await {
-                Ok(Some(Ok(Message::Text(text)))) => {
-                    if let Ok(val) = serde_json::from_str::<Value>(&text) {
-                        if val[0] == "EOSE" {
-                            break;
-                        }
-                        if val[0] == "EVENT" {
-                            count += 1;
-                        }
-                    }
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_secs(5), stream.next()).await
+        {
+            if let Ok(val) = serde_json::from_str::<Value>(&text) {
+                if val[0] == "EOSE" {
+                    break;
                 }
-                _ => break,
+                if val[0] == "EVENT" {
+                    count += 1;
+                }
             }
         }
         eprintln!("  {label}: {count} results in {:.2?}", q_start.elapsed());

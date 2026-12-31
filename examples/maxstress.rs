@@ -3,49 +3,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt, stream::SplitSink, stream::SplitStream};
-use secp256k1::{Keypair, SECP256K1, SecretKey};
-use serde_json::Value;
-use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::task::JoinSet;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 use tungstenite::Message;
 
+#[path = "../tests/relay/signing.rs"]
+mod signing;
+
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 const EVENTS_PER_KEY: usize = 5000;
 
-fn sign_event_at(
-    secret_hex: &str,
-    kind: u32,
-    content: &str,
-    tags: Vec<Vec<String>>,
-    created_at: u64,
-) -> Value {
-    let secret_bytes = hex::decode(secret_hex).unwrap();
-    let sk = SecretKey::from_slice(&secret_bytes).unwrap();
-    let kp = Keypair::from_secret_key(SECP256K1, &sk);
-    let (xonly, _) = kp.x_only_public_key();
-    let pubkey_hex = hex::encode(xonly.serialize());
-
-    let canonical =
-        serde_json::to_string(&(0u8, &pubkey_hex, created_at, kind, &tags, content)).unwrap();
-    let hash = Sha256::digest(canonical.as_bytes());
-    let id_hex = hex::encode(hash);
-    let sig = SECP256K1.sign_schnorr_no_aux_rand(hash.as_slice(), &kp);
-    let sig_hex = hex::encode(sig.to_byte_array());
-
-    serde_json::json!({
-        "id": id_hex,
-        "pubkey": pubkey_hex,
-        "created_at": created_at,
-        "kind": kind,
-        "tags": tags,
-        "content": content,
-        "sig": sig_hex,
-    })
-}
-
+#[derive(Default)]
 struct Stats {
     sent: AtomicU64,
     oks: AtomicU64,
@@ -57,16 +27,17 @@ struct Stats {
 }
 
 impl Stats {
-    fn new() -> Self {
-        Self {
-            sent: AtomicU64::new(0),
-            oks: AtomicU64::new(0),
-            ok_true: AtomicU64::new(0),
-            ok_false: AtomicU64::new(0),
-            errors: AtomicU64::new(0),
-            queries: AtomicU64::new(0),
-            query_results: AtomicU64::new(0),
+    fn count_reply(&self, text: &str) {
+        if !text.starts_with("[\"OK\"") {
+            return;
         }
+        self.oks.fetch_add(1, Ordering::Relaxed);
+        let outcome = if text.contains(",true,") {
+            &self.ok_true
+        } else {
+            &self.ok_false
+        };
+        outcome.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -80,8 +51,6 @@ async fn connect(url: &str) -> Option<WsStream> {
     }
 }
 
-/// Writer send-half: blast pre-signed events as fast as possible.
-/// Zero CPU work during blast — just feeding pre-computed strings.
 async fn writer_send(
     mut sink: SplitSink<WsStream, Message>,
     events: Arc<Vec<String>>,
@@ -91,7 +60,6 @@ async fn writer_send(
     const FLUSH_EVERY: usize = 50;
     let mut unflushed = 0usize;
 
-    // Loop over pre-signed events, wrapping around if we exhaust them
     let mut idx = 0;
     while running.load(Ordering::Relaxed) {
         let msg = &events[idx % events.len()];
@@ -116,7 +84,6 @@ async fn writer_send(
     let _ = sink.flush().await;
 }
 
-/// Writer recv-half: drain OK messages and count them.
 async fn writer_recv(
     mut stream: SplitStream<WsStream>,
     stats: Arc<Stats>,
@@ -125,14 +92,7 @@ async fn writer_recv(
     while running.load(Ordering::Relaxed) {
         match tokio::time::timeout(Duration::from_millis(500), stream.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
-                if text.starts_with("[\"OK\"") {
-                    stats.oks.fetch_add(1, Ordering::Relaxed);
-                    if text.contains(",true,") {
-                        stats.ok_true.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        stats.ok_false.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                stats.count_reply(&text);
             }
             Ok(Some(Ok(_))) => {}
             Ok(Some(Err(_))) | Ok(None) => break,
@@ -145,21 +105,13 @@ async fn writer_recv(
     while Instant::now() < deadline {
         match tokio::time::timeout(Duration::from_millis(200), stream.next()).await {
             Ok(Some(Ok(Message::Text(text)))) => {
-                if text.starts_with("[\"OK\"") {
-                    stats.oks.fetch_add(1, Ordering::Relaxed);
-                    if text.contains(",true,") {
-                        stats.ok_true.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        stats.ok_false.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                stats.count_reply(&text);
             }
             _ => break,
         }
     }
 }
 
-/// Reader connection: subscribe, drain results, close sub, repeat.
 async fn reader_loop(url: String, stats: Arc<Stats>, running: Arc<AtomicBool>) {
     let mut sub_id: u64 = 0;
 
@@ -212,7 +164,6 @@ async fn reader_loop(url: String, stats: Arc<Stats>, running: Arc<AtomicBool>) {
     }
 }
 
-/// Reporter: prints stats every second.
 async fn reporter(stats: Arc<Stats>, running: Arc<AtomicBool>, start: Instant) {
     let mut prev_sent: u64 = 0;
     let mut prev_oks: u64 = 0;
@@ -261,7 +212,7 @@ async fn main() {
     eprintln!("duration:    {duration_secs}s");
     eprintln!();
 
-    // --- Phase 1: Pre-sign all events (CPU-intensive, done before timing) ---
+    // Phase 1: Pre-sign all events
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -285,7 +236,7 @@ async fn main() {
         let mut events = Vec::with_capacity(EVENTS_PER_KEY);
         for i in 0..EVENTS_PER_KEY {
             let tags = vec![vec!["t".into(), "stress".into()]];
-            let event = sign_event_at(key, 1, &format!("s{i}"), tags, ts);
+            let event = signing::sign_event_at(key, 1, &format!("s{i}"), tags, ts);
             events.push(serde_json::to_string(&("EVENT", &event)).unwrap());
             ts += 1;
         }
@@ -299,13 +250,12 @@ async fn main() {
     );
     eprintln!();
 
-    // --- Phase 2: Blast (client does near-zero CPU work) ---
-    let stats = Arc::new(Stats::new());
+    // Phase 2: Blast
+    let stats = Arc::new(Stats::default());
     let running = Arc::new(AtomicBool::new(true));
 
     let start = Instant::now();
 
-    // Spawn reporter
     let r_stats = Arc::clone(&stats);
     let r_running = Arc::clone(&running);
     let reporter_handle = tokio::spawn(reporter(r_stats, r_running, start));
@@ -319,7 +269,6 @@ async fn main() {
         let running = Arc::clone(&running);
 
         tasks.spawn(async move {
-            // Stagger connects slightly
             if i > 0 {
                 tokio::time::sleep(Duration::from_millis(i as u64 * 5)).await;
             }
@@ -348,7 +297,6 @@ async fn main() {
         });
     }
 
-    // Spawn reader connections
     for i in 0..num_readers {
         let url = url.to_string();
         let stats = Arc::clone(&stats);
@@ -360,7 +308,6 @@ async fn main() {
         });
     }
 
-    // Wait for duration
     tokio::time::sleep(Duration::from_secs(duration_secs)).await;
     running.store(false, Ordering::Relaxed);
     eprintln!();
@@ -381,7 +328,6 @@ async fn main() {
 
     let _ = reporter_handle.await;
 
-    // Final summary
     let elapsed = start.elapsed();
     let sent = stats.sent.load(Ordering::Relaxed);
     let oks = stats.oks.load(Ordering::Relaxed);

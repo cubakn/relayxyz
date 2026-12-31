@@ -1,6 +1,11 @@
+use std::time::Duration;
+
 use crate::common::{
     self, TEST_RELAY_URL, keypair_from_hex, sign_auth_event, sign_event, sign_event_at,
 };
+use crate::signing::sign_event_as;
+use bech32::{Bech32, Hrp};
+use relayxyz::event::unix_now;
 use serde_json::{Value, json};
 
 const ALICE_SK: &str = "9a1e56de76e09e3e44e9e98afd6a6ad92f7df08d73c0edf1a0e5b22355870002";
@@ -112,10 +117,6 @@ async fn test_auth_expired_timestamp() {
     relay.admin_add(&alice_pubkey).await;
 
     let mut client = relay.connect().await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
     let old_auth = sign_event_at(
         ALICE_SK,
         22242,
@@ -124,7 +125,7 @@ async fn test_auth_expired_timestamp() {
             vec!["relay".into(), TEST_RELAY_URL.into()],
             vec!["challenge".into(), client.challenge.clone()],
         ],
-        now - 700,
+        unix_now() - 700,
     );
     let msg = serde_json::to_string(&("AUTH", &old_auth)).unwrap();
     let replies = client.send(&msg).await;
@@ -590,76 +591,73 @@ async fn test_deprecated_recommend_relay_rejected() {
     client.publish(&sign_event(ALICE_SK, 10002, "", tags)).await;
 }
 
-#[tokio::test]
-async fn test_nostr_uri_excluded_from_grapheme_count() {
-    let relay = common::TestRelay::start_with_overrides(false, |c| {
-        c.max_content_graphemes = 20;
-    })
-    .await;
-    let mut client = relay.connect().await;
-
-    let content = "hello test nostr:nevent1qqsabcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz done";
-    let event = sign_event(ALICE_SK, 1, content, vec![]);
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        ok.accepted,
-        "nostr: URIs should not count toward grapheme limit: {}",
-        ok.message
-    );
+fn nostr_link(prefix: &str) -> String {
+    let hrp = Hrp::parse(prefix).unwrap();
+    format!("nostr:{}", bech32::encode::<Bech32>(hrp, &[7; 32]).unwrap())
 }
 
 #[tokio::test]
-async fn test_nostr_uri_only_text_counted() {
+async fn test_only_real_nostr_links_are_free() {
     let relay = common::TestRelay::start_with_overrides(false, |c| {
         c.max_content_graphemes = 10;
     })
     .await;
     let mut client = relay.connect().await;
+    let (npub, note) = (nostr_link("npub"), nostr_link("note"));
 
-    let content = "this is too long nostr:note1abc";
-    let event = sign_event(ALICE_SK, 1, content, vec![]);
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        !ok.accepted,
-        "real text exceeding limit should still be rejected"
-    );
-    assert!(ok.message.contains("content exceeds"));
+    for content in [
+        format!("hey {npub}"),
+        format!("cc {npub} {note}!"),
+        format!("{npub}{note}"),
+    ] {
+        client
+            .publish(&sign_event(ALICE_SK, 1, &content, vec![]))
+            .await;
+    }
+
+    for content in [
+        format!("this is too long {note}"),
+        "nostr:this nostr:is nostr:free".to_string(),
+        format!("{npub}withtextstuckon"),
+        nostr_link("nsec"),
+    ] {
+        let ok = client
+            .publish_ok(&sign_event(ALICE_SK, 1, &content, vec![]))
+            .await;
+        assert!(!ok.accepted, "{content} should be rejected");
+        assert!(ok.message.contains("content exceeds 10 grapheme"));
+    }
 }
 
 #[tokio::test]
-async fn test_nostr_uri_multiple_refs_stripped() {
-    let relay = common::TestRelay::start_with_overrides(false, |c| {
-        c.max_content_graphemes = 20;
-    })
-    .await;
+async fn test_note_byte_cap() {
+    let relay = common::TestRelay::start_open().await;
     let mut client = relay.connect().await;
+    let stacked_accents = |bytes: usize| format!("aa{}", "\u{301}".repeat((bytes - 2) / 2));
 
-    let content = "cc nostr:npub1abcdefghijk nostr:note1zyxwvutsrqponmlkjihgfedcba";
-    let event = sign_event(ALICE_SK, 1, content, vec![]);
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        ok.accepted,
-        "multiple nostr: URIs should all be stripped: {}",
-        ok.message
-    );
+    client
+        .publish(&sign_event(ALICE_SK, 1, &stacked_accents(8192), vec![]))
+        .await;
+    for event in [
+        sign_event(ALICE_SK, 1, &stacked_accents(8194), vec![]),
+        repost_of_note(6, &stacked_accents(8194)),
+    ] {
+        let ok = client.publish_ok(&event).await;
+        assert!(!ok.accepted && ok.message.contains("content exceeds 8192 bytes"));
+    }
 }
 
-#[tokio::test]
-async fn test_nostr_uri_at_end_of_content() {
-    let relay = common::TestRelay::start_with_overrides(false, |c| {
-        c.max_content_graphemes = 10;
-    })
-    .await;
-    let mut client = relay.connect().await;
+fn repost(kind: u32, content: &str) -> Value {
+    sign_event(
+        ALICE_SK,
+        kind,
+        content,
+        vec![vec!["e".into(), "a".repeat(64)]],
+    )
+}
 
-    let content = "hey nostr:nevent1qqsabcdef0123456789abcdefghijklmnop";
-    let event = sign_event(ALICE_SK, 1, content, vec![]);
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        ok.accepted,
-        "trailing nostr: URI should be stripped: {}",
-        ok.message
-    );
+fn repost_of_note(kind: u32, note: &str) -> Value {
+    repost(kind, &sign_event(BOB_SK, 1, note, vec![]).to_string())
 }
 
 #[tokio::test]
@@ -669,146 +667,71 @@ async fn test_repost_embedded_nostr_uri_stripped() {
     })
     .await;
     let mut client = relay.connect().await;
-
-    let embedded = json!({
-        "id": "a".repeat(64),
-        "pubkey": "b".repeat(64),
-        "created_at": 1700000000u64,
-        "kind": 1,
-        "tags": [],
-        "content": "short nostr:nevent1qqsabcdefghijklmnopqrstuvwxyz0123456789abcdef",
-        "sig": "c".repeat(128),
-    });
-    let event = sign_event(
-        ALICE_SK,
-        6,
-        &serde_json::to_string(&embedded).unwrap(),
-        vec![vec!["e".to_string(), "a".repeat(64)]],
-    );
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        ok.accepted,
-        "nostr: URIs in reposted content should be stripped: {}",
-        ok.message
-    );
+    let note = format!("short {}", nostr_link("nevent"));
+    client.publish(&repost_of_note(6, &note)).await;
 }
 
 #[tokio::test]
-async fn test_repost_short_content_accepted() {
+async fn test_repost_accepted() {
     let relay = common::TestRelay::start_open().await;
     let mut client = relay.connect().await;
-
-    let embedded = json!({
-        "id": "a".repeat(64),
-        "pubkey": "b".repeat(64),
-        "created_at": 1700000000u64,
-        "kind": 1,
-        "tags": [],
-        "content": "short note",
-        "sig": "c".repeat(128),
-    });
-    let event = sign_event(
-        ALICE_SK,
-        6,
-        &serde_json::to_string(&embedded).unwrap(),
-        vec![vec!["e".to_string(), "a".repeat(64)]],
-    );
-    let ok = client.publish_ok(&event).await;
-    assert!(ok.accepted, "repost of short note should be accepted");
-}
-
-#[tokio::test]
-async fn test_repost_empty_content_accepted() {
-    let relay = common::TestRelay::start_open().await;
-    let mut client = relay.connect().await;
-
-    let event = sign_event(ALICE_SK, 6, "", vec![vec!["e".to_string(), "a".repeat(64)]]);
-    let ok = client.publish_ok(&event).await;
-    assert!(ok.accepted, "tag-only repost should be accepted");
+    client.publish(&repost_of_note(6, "short note")).await;
+    client.publish(&repost(6, "")).await;
 }
 
 #[tokio::test]
 async fn test_repost_long_content_rejected() {
     let relay = common::TestRelay::start_open().await;
     let mut client = relay.connect().await;
-
-    let long_content = "a".repeat(281);
-    let embedded = json!({
-        "id": "a".repeat(64),
-        "pubkey": "b".repeat(64),
-        "created_at": 1700000000u64,
-        "kind": 1,
-        "tags": [],
-        "content": long_content,
-        "sig": "c".repeat(128),
-    });
-    let event = sign_event(
-        ALICE_SK,
-        6,
-        &serde_json::to_string(&embedded).unwrap(),
-        vec![vec!["e".to_string(), "a".repeat(64)]],
-    );
-    let ok = client.publish_ok(&event).await;
-    assert!(!ok.accepted, "repost of long note should be rejected");
-    assert!(ok.message.contains("reposted event content exceeds"));
+    for kind in [6, 16] {
+        let event = repost_of_note(kind, &"a".repeat(281));
+        let ok = client.publish_ok(&event).await;
+        assert!(!ok.accepted, "kind {kind} should be rejected");
+        assert!(ok.message.contains("reposted event content exceeds"));
+    }
 }
 
 #[tokio::test]
-async fn test_generic_repost_long_content_rejected() {
+async fn test_repost_content_must_be_an_event() {
     let relay = common::TestRelay::start_open().await;
     let mut client = relay.connect().await;
-
-    let long_content = "a".repeat(281);
-    let embedded = json!({
-        "id": "a".repeat(64),
-        "pubkey": "b".repeat(64),
-        "created_at": 1700000000u64,
-        "kind": 1,
-        "tags": [],
-        "content": long_content,
-        "sig": "c".repeat(128),
-    });
-    let event = sign_event(
-        ALICE_SK,
-        16,
-        &serde_json::to_string(&embedded).unwrap(),
-        vec![vec!["e".to_string(), "a".repeat(64)]],
-    );
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        !ok.accepted,
-        "generic repost of long note should be rejected"
-    );
-    assert!(ok.message.contains("reposted event content exceeds"));
-}
-
-#[tokio::test]
-async fn test_repost_invalid_json_rejected() {
-    let relay = common::TestRelay::start_open().await;
-    let mut client = relay.connect().await;
-
-    let event = sign_event(
-        ALICE_SK,
-        6,
+    for content in [
         "not valid json",
-        vec![vec!["e".to_string(), "a".repeat(64)]],
-    );
-    let ok = client.publish_ok(&event).await;
-    assert!(
-        !ok.accepted,
-        "repost with invalid JSON content should be rejected"
-    );
-    assert!(ok.message.contains("valid event JSON"));
+        r#""a string""#,
+        "[]",
+        r#"{"content":"x"}"#,
+    ] {
+        let ok = client.publish_ok(&repost(6, content)).await;
+        assert!(!ok.accepted, "{content} should be rejected");
+        assert!(ok.message.contains("valid event JSON"));
+    }
+}
+
+/// RUSTSEC serde_json advisory: this overflowed the stack and aborted the whole relay.
+#[tokio::test]
+async fn test_nested_raw_value_repost_does_not_crash() {
+    let mut nested = "1".to_string();
+    for _ in 0..80 {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let ok = client.publish_ok(&repost(6, &nested)).await;
+    assert!(!ok.accepted);
 }
 
 #[tokio::test]
 async fn test_snapshot_auth() {
     let relay = common::TestRelay::start().await;
 
-    let (status, _) = common::admin_snapshot_request(relay.addr, "").await;
+    let (status, _) = relay.admin_snapshot_with_key("").await;
     assert_eq!(status, 401);
 
-    let (status, _) = common::admin_snapshot_request(relay.addr, "wrong-key").await;
+    let (status, _) = relay.admin_snapshot_with_key("wrong-key").await;
     assert_eq!(status, 401);
 
     let (status, body) = relay.admin_snapshot().await;
@@ -1004,4 +927,266 @@ async fn test_req_filter_count_capped() {
             .any(|r| r[0] == "CLOSED" && r[2].as_str().unwrap_or("").contains("too many filters")),
         "got: {replies:?}"
     );
+}
+
+#[tokio::test]
+async fn test_query_returns_newest_across_authors() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let (alice, _) = keypair_from_hex(ALICE_SK);
+    let (bob, _) = keypair_from_hex(BOB_SK);
+    let t = unix_now();
+    for i in 0..5 {
+        client
+            .publish(&sign_event_at(
+                ALICE_SK,
+                1,
+                &format!("old{i}"),
+                vec![],
+                t - 1000 + i,
+            ))
+            .await;
+    }
+    for i in 0..5 {
+        client
+            .publish(&sign_event_at(
+                BOB_SK,
+                1,
+                &format!("new{i}"),
+                vec![],
+                t - 10 + i,
+            ))
+            .await;
+    }
+    let events = client
+        .query(
+            "q",
+            json!({"authors": [alice, bob], "kinds": [1], "limit": 5}),
+        )
+        .await;
+    assert_eq!(events.len(), 5);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["content"].as_str().unwrap().starts_with("new")),
+        "expected newest-5, got {:?}",
+        events
+            .iter()
+            .map(|e| e["content"].clone())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn test_pipelined_delete_removes_event() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let e = sign_event(ALICE_SK, 1, "pipelined", vec![]);
+    let id = e["id"].as_str().unwrap().to_string();
+    let d = sign_event(ALICE_SK, 5, "", vec![vec!["e".into(), id.clone()]]);
+    client.send_raw(&json!(["EVENT", e]).to_string()).await;
+    client.send_raw(&json!(["EVENT", d]).to_string()).await;
+    client
+        .recv_until(|v| v[0] == "OK" && v[1] == d["id"], Duration::from_secs(2))
+        .await;
+    assert_eq!(client.query("q", json!({"ids": [id]})).await.len(), 0);
+}
+
+#[tokio::test]
+async fn test_deleted_event_cannot_be_republished() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let event = sign_event(ALICE_SK, 1, "once", vec![]);
+    let id = client.publish(&event).await;
+    let deletion = sign_event(ALICE_SK, 5, "", vec![vec!["e".into(), id.clone()]]);
+    client.publish(&deletion).await;
+
+    let ok = client.publish_ok(&event).await;
+    assert!(!ok.accepted);
+    assert_eq!(ok.message, "deleted: user requested deletion");
+    assert_eq!(client.query("q", json!({"ids": [id]})).await.len(), 0);
+}
+
+#[tokio::test]
+async fn test_deletion_by_another_author_does_not_block_publishing() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let event = sign_event(ALICE_SK, 1, "mine", vec![]);
+    let id = event["id"].as_str().unwrap().to_string();
+    let deletion = sign_event(BOB_SK, 5, "", vec![vec!["e".into(), id]]);
+    client.publish(&deletion).await;
+    client.publish(&event).await;
+}
+
+#[tokio::test]
+async fn test_address_deletion_covers_all_older_versions() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let (alice, _) = keypair_from_hex(ALICE_SK);
+    let t = unix_now();
+    let version = |created_at| sign_event_at(ALICE_SK, 10002, "", vec![], created_at);
+    let address = vec![vec!["a".into(), format!("10002:{alice}:")]];
+    let filter = json!({"authors": [alice], "kinds": [10002]});
+
+    client.publish(&version(t - 50)).await;
+    client
+        .publish(&sign_event_at(ALICE_SK, 5, "", address, t - 40))
+        .await;
+    assert_eq!(client.query("q", filter.clone()).await.len(), 0);
+
+    let ok = client.publish_ok(&version(t - 60)).await;
+    assert!(!ok.accepted && ok.message.starts_with("deleted:"));
+
+    client.publish(&version(t - 30)).await;
+    assert_eq!(client.query("after", filter).await.len(), 1);
+}
+
+#[tokio::test]
+async fn test_unindexable_tag_filter_matches_nothing() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    client.publish(&sign_event(ALICE_SK, 1, "x", vec![])).await;
+    assert_eq!(
+        client.query("q", json!({"#emoji": ["nope"]})).await.len(),
+        0
+    );
+    assert_eq!(client.query("q2", json!({"ids": [""]})).await.len(), 0);
+}
+
+#[tokio::test]
+async fn test_req_dedup_across_filters() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    client
+        .publish(&sign_event(ALICE_SK, 1, "once", vec![]))
+        .await;
+    let events = client.query("q", json!({"kinds": [1]})).await;
+    assert_eq!(events.len(), 1);
+    let req = json!(["REQ", "d", {"kinds": [1]}, {"kinds": [1]}, {"kinds": [1]}]).to_string();
+    let replies = client.send(&req).await;
+    assert_eq!(replies.iter().filter(|v| v[0] == "EVENT").count(), 1);
+}
+
+#[tokio::test]
+async fn test_uppercase_pubkey_rejected() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let (pubkey, keypair) = keypair_from_hex(ALICE_SK);
+    let uppercase = pubkey.to_uppercase();
+    let event = sign_event_as(&uppercase, &keypair, 1, "UP", vec![], unix_now());
+    let ok = client.publish_ok(&event).await;
+    assert!(!ok.accepted, "uppercase pubkey should be rejected");
+}
+
+#[tokio::test]
+async fn test_limit_zero_returns_no_stored_events() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    client.publish(&sign_event(ALICE_SK, 1, "x", vec![])).await;
+    let events = client.query("q", json!({"kinds": [1], "limit": 0})).await;
+    assert_eq!(events.len(), 0);
+}
+
+#[tokio::test]
+async fn test_refused_req_ends_the_subscription_it_replaces() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    client.query("s", json!({"kinds": [1]})).await;
+
+    let too_broad: Vec<u32> = (0..51).collect();
+    let req = json!(["REQ", "s", {"kinds": too_broad}]).to_string();
+    assert_eq!(client.send(&req).await[0][0], "CLOSED");
+
+    let event = sign_event(ALICE_SK, 1, "x", vec![]);
+    let replies = client.send(&json!(["EVENT", event]).to_string()).await;
+    assert!(replies.iter().all(|r| r[0] != "EVENT"), "got: {replies:?}");
+}
+
+#[tokio::test]
+async fn test_extra_toplevel_fields_dropped() {
+    let relay = common::TestRelay::start_open().await;
+    let mut client = relay.connect().await;
+    let mut e = sign_event(ALICE_SK, 1, "clean", vec![]);
+    e["injected"] = json!("should not survive");
+    let id = client.publish(&e).await;
+    let got = client.query("q", json!({"ids": [id]})).await;
+    assert_eq!(got.len(), 1);
+    assert!(
+        got[0].get("injected").is_none(),
+        "unsigned field was stored"
+    );
+}
+
+fn dm(from: &str, to: &str, created_at: u64) -> Value {
+    let (recipient, _) = keypair_from_hex(to);
+    let tags = vec![vec!["p".into(), recipient]];
+    sign_event_at(from, 4, "cipher?iv=x", tags, created_at)
+}
+
+#[tokio::test]
+async fn test_dms_served_only_to_participants() {
+    const CAROL_SK: &str = "3c2e0f6d7f4e8a9b1c5d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e1f2a3c";
+    let relay = common::TestRelay::start_open().await;
+    let mut publisher = relay.connect().await;
+    publisher.publish(&dm(ALICE_SK, BOB_SK, unix_now())).await;
+
+    for (reader, expected) in [(ALICE_SK, 1), (BOB_SK, 1), (CAROL_SK, 0)] {
+        let mut client = relay.connect().await;
+        let mixed = client.query("mixed", json!({"kinds": [1, 4]})).await;
+        assert_eq!(mixed.len(), 0, "DMs leaked to an anonymous reader");
+
+        let req = json!(["REQ", "dms", {"kinds": [4]}]).to_string();
+        let replies = client.send(&req).await;
+        assert_eq!(replies[0][0], "AUTH");
+        assert_eq!(replies[1][0], "CLOSED");
+        assert!(
+            replies[1][2]
+                .as_str()
+                .unwrap()
+                .starts_with("auth-required:")
+        );
+
+        client.challenge = replies[0][1].as_str().unwrap().to_string();
+        client.authenticate(reader).await;
+        let dms = client.query("dms", json!({"kinds": [4]})).await;
+        assert_eq!(dms.len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn test_unreadable_dms_do_not_use_up_the_limit() {
+    let relay = common::TestRelay::start().await;
+    let mut alice = relay.authed_client(ALICE_SK).await;
+    let mut bob = relay.authed_client(BOB_SK).await;
+    let t = unix_now();
+    alice.publish(&dm(ALICE_SK, BOB_SK, t - 10)).await;
+    for i in 0..3 {
+        alice.publish(&dm(ALICE_SK, ALICE_SK, t + i)).await;
+    }
+    let dms = bob.query("q", json!({"kinds": [4], "limit": 1})).await;
+    assert_eq!(dms.len(), 1);
+}
+
+#[tokio::test]
+async fn test_live_dms_reach_only_participants() {
+    let relay = common::TestRelay::start().await;
+    let mut alice = relay.authed_client(ALICE_SK).await;
+    let mut bob = relay.authed_client(BOB_SK).await;
+    let mut anonymous = relay.connect().await;
+    let filter = json!({"kinds": [1, 4]});
+    bob.query("live", filter.clone()).await;
+    anonymous.query("live", filter).await;
+
+    alice.publish(&dm(ALICE_SK, BOB_SK, unix_now())).await;
+    assert_eq!(bob.expect_event("live").await["kind"], 4);
+    let leaked = anonymous.collect(Duration::from_millis(300)).await;
+    assert!(leaked.is_empty(), "got: {leaked:?}");
+}
+
+#[tokio::test]
+async fn test_dms_open_without_relay_url() {
+    let relay = common::TestRelay::start_with_overrides(false, |c| c.relay_url = None).await;
+    let mut client = relay.connect().await;
+    client.publish(&dm(ALICE_SK, BOB_SK, unix_now())).await;
+    assert_eq!(client.query("q", json!({"kinds": [4]})).await.len(), 1);
 }

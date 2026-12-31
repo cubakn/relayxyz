@@ -6,7 +6,7 @@
 cargo test
 ```
 
-59 integration tests covering auth, publishing, queries, replaceable events, deletion, tags, kind validation, rate limits, and edge cases. All run against an in-process relay with a temp database. Rate limiting is disabled in tests.
+Unit tests live next to the code. Integration tests in `tests/relay/` run against an in-process relay with a temp database and rate limits off.
 
 ### Stress test
 
@@ -18,17 +18,17 @@ Spawns 50 keys × 200 events = 10,000 events across 50 concurrent WebSocket conn
 
 ### Benchmarking a deployed relay
 
-`examples/stress.rs` is a standalone client binary that connects to a running relay. Use it to benchmark a real deployment.
+`examples/maxstress.rs` is a standalone client binary that connects to a running relay. Use it to benchmark a real deployment.
 
 ```bash
-cargo zigbuild --release --example stress --target x86_64-unknown-linux-musl
-scp target/x86_64-unknown-linux-musl/release/examples/stress root@your-server:/tmp/
+cargo zigbuild --release --example maxstress --target x86_64-unknown-linux-musl
+scp target/x86_64-unknown-linux-musl/release/examples/maxstress root@your-server:/tmp/
 
 # on the server
-./stress ws://127.0.0.1:7777 200 500   # 200 keys × 500 events = 100k
+./maxstress ws://127.0.0.1:7777 200 30   # 200 connections for 30 seconds
 ```
 
-Arguments: `stress <relay_url> [num_keys] [events_per_key]`. Defaults to `ws://127.0.0.1:7777 100 500`.
+Arguments: `maxstress <relay_url> [connections] [seconds]`. Defaults to `ws://127.0.0.1:7777 50 30`.
 
 ---
 
@@ -131,7 +131,7 @@ nak event -k 1 -c "should fail" --sec $ALICE_SEC ws://localhost:7777
 
 #### 3a. Publish a Kind 1 (short text note)
 
-**Tests:** An authenticated, whitelisted pubkey can publish a kind 1 event (max 280 graphemes). `nostr:` URI references are excluded from the grapheme count.
+**Tests:** An authenticated, whitelisted pubkey can publish a kind 1 event (max 280 graphemes). Valid `nostr:` links are excluded from the grapheme count.
 
 ```bash
 nak event -k 1 -c "hello from Alice" --sec $ALICE_SEC --auth ws://localhost:7777
@@ -151,7 +151,7 @@ nak key generate | xargs -I{} nak event -k 1 -c "I'm not allowed" --sec {} --aut
 
 #### 3c. Publish rejected: content too long (kind 1)
 
-**Tests:** Kind 1 events over 280 graphemes are rejected (after stripping `nostr:` URIs).
+**Tests:** Kind 1 events over 280 graphemes are rejected (not counting valid `nostr:` links).
 
 ```bash
 nak event -k 1 -c "$(python3 -c "print('a' * 281)")" --sec $ALICE_SEC --auth ws://localhost:7777
@@ -279,16 +279,16 @@ nak event -k 4 \
 
 #### 4c. Retrieve DMs sent to Bob
 
-**Tests:** Querying kind 4 events tagged with Bob's pubkey returns his DMs.
+**Tests:** DMs are served only to their author or recipient, so reading them needs `--auth`. Without it the relay answers `auth-required`.
 
 ```bash
-nak req -k 4 -p $BOB_PUB ws://localhost:7777
+nak req -k 4 -p $BOB_PUB --auth --sec $BOB_SEC ws://localhost:7777
 ```
 
 #### 4d. Retrieve DMs authored by Alice
 
 ```bash
-nak req -k 4 -a $ALICE_PUB ws://localhost:7777
+nak req -k 4 -a $ALICE_PUB --auth --sec $ALICE_SEC ws://localhost:7777
 ```
 
 #### 4e. Decrypt a received DM
@@ -296,7 +296,7 @@ nak req -k 4 -a $ALICE_PUB ws://localhost:7777
 Fetch the DM event and decrypt it. First get the event content:
 
 ```bash
-EVENT_CONTENT=$(nak req -k 4 -p $BOB_PUB -l 1 ws://localhost:7777 | jq -r '.content')
+EVENT_CONTENT=$(nak req -k 4 -p $BOB_PUB -l 1 --auth --sec $BOB_SEC ws://localhost:7777 | jq -r '.content')
 
 nak decrypt --nip04 --sec $BOB_SEC -p $ALICE_PUB "$EVENT_CONTENT"
 ```
@@ -418,7 +418,7 @@ nak req -k 10000 -a $ALICE_PUB ws://localhost:7777
 
 ### 9. Edge Cases and Error Handling
 
-#### 6a. Duplicate event
+#### 9a. Duplicate event
 
 **Tests:** Publishing the same event twice returns OK but doesn't store a duplicate.
 
@@ -431,7 +431,7 @@ echo "$EVENT_JSON" | nak event --auth ws://localhost:7777
 
 **Expected:** Both return OK. Querying should only return one copy.
 
-#### 6b. Max subscriptions (20)
+#### 9b. Max subscriptions (20)
 
 **Tests:** The relay enforces a maximum of 20 concurrent subscriptions per connection. This is harder to test with nak alone but can be verified by watching relay logs.
 
