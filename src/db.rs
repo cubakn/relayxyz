@@ -1,492 +1,463 @@
 use std::collections::HashSet;
+use std::fmt;
 use std::sync::Arc;
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{
+    Database, ReadOnlyTable, ReadableTable, StorageError, Table, TableDefinition, WriteTransaction,
+};
 
-use crate::error::RelayError;
-use crate::event::{Event, is_indexable_tag, is_replaceable};
+use crate::access::ReadAccess;
+use crate::event::{Event, KIND_DELETION, SerializedEvent, is_indexable_tag, is_replaceable};
 use crate::subscription::Filter;
 
+type KindKey = (u32, u64, &'static str);
+type AuthorKey = (&'static str, u32, u64, &'static str);
+type TagKey = (&'static str, &'static str, u64, &'static str);
+
 const EVENTS: TableDefinition<&str, &[u8]> = TableDefinition::new("events");
-const IDX_KIND: TableDefinition<(u32, u64, &str), ()> = TableDefinition::new("idx_kind");
-const IDX_AUTHOR: TableDefinition<(&str, u32, u64, &str), ()> = TableDefinition::new("idx_author");
-const IDX_TAG: TableDefinition<(&str, &str, u64, &str), ()> = TableDefinition::new("idx_tag");
+const IDX_KIND: TableDefinition<KindKey, ()> = TableDefinition::new("idx_kind");
+const IDX_AUTHOR: TableDefinition<AuthorKey, ()> = TableDefinition::new("idx_author");
+const IDX_TAG: TableDefinition<TagKey, ()> = TableDefinition::new("idx_tag");
 const ALLOWED_PUBKEYS: TableDefinition<&str, ()> = TableDefinition::new("allowed_pubkeys");
 
-const RANGE_END: &str = concat!(
-    "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-    "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-    "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-    "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-);
+/// Sorts after every hex id, so it closes a range over ids.
+const ID_END: &str = "\x7f";
+
+#[derive(Debug)]
+pub struct DbError(Box<redb::Error>);
+
+impl<E: Into<redb::Error>> From<E> for DbError {
+    fn from(e: E) -> Self {
+        Self(Box::new(e.into()))
+    }
+}
+
+impl fmt::Display for DbError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "db: {}", self.0)
+    }
+}
+
+type DbResult<T> = Result<T, DbError>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Stored,
+    Duplicate,
+    Deleted,
+}
+
+pub struct StoredEvent {
+    pub id: String,
+    pub created_at: u64,
+    pub raw: String,
+}
 
 pub struct Db {
     inner: Database,
 }
 
 impl Db {
-    pub fn open(path: &str) -> Result<Self, RelayError> {
-        let db = Database::create(path)?;
-        let tx = db.begin_write()?;
-        {
-            let _ = tx.open_table(EVENTS)?;
-            let _ = tx.open_table(IDX_KIND)?;
-            let _ = tx.open_table(IDX_AUTHOR)?;
-            let _ = tx.open_table(IDX_TAG)?;
-            let _ = tx.open_table(ALLOWED_PUBKEYS)?;
-        }
-        tx.commit()?;
-
-        // Migration: populate IDX_TAG from existing events if needed
-        let needs_migration = {
-            let read_tx = db.begin_read()?;
-            let events_table = read_tx.open_table(EVENTS)?;
-            let tag_table = read_tx.open_table(IDX_TAG)?;
-            let has_events = events_table.iter()?.next().is_some();
-            let has_tags = tag_table.iter()?.next().is_some();
-            has_events && !has_tags
+    pub fn open(path: &str) -> DbResult<Self> {
+        let db = Self {
+            inner: Database::create(path)?,
         };
-
-        if needs_migration {
-            let all_events: Vec<Vec<u8>> = {
-                let read_tx = db.begin_read()?;
-                let events_table = read_tx.open_table(EVENTS)?;
-                events_table
-                    .iter()?
-                    .filter_map(|e| e.ok().map(|e| e.1.value().to_vec()))
-                    .collect()
-            };
-
-            let tx = db.begin_write()?;
-            {
-                let mut idx_tag = tx.open_table(IDX_TAG)?;
-                for data in &all_events {
-                    if let Ok(event) = serde_json::from_slice::<Event>(data) {
-                        insert_tag_entries(&mut idx_tag, &event)?;
-                    }
-                }
-            }
-            tx.commit()?;
-            eprintln!("migrated tag index ({} events)", all_events.len());
-        }
-
-        Ok(Self { inner: db })
+        let tx = db.inner.begin_write()?;
+        tx.open_table(ALLOWED_PUBKEYS)?;
+        EventTables::open(&tx)?.build_missing_tag_index()?;
+        tx.commit()?;
+        Ok(db)
     }
 
-    pub fn is_whitelisted(&self, pubkey: &str) -> Result<bool, RelayError> {
-        let tx = self.inner.begin_read()?;
-        let table = tx.open_table(ALLOWED_PUBKEYS)?;
+    pub fn is_whitelisted(&self, pubkey: &str) -> DbResult<bool> {
+        let table = self.inner.begin_read()?.open_table(ALLOWED_PUBKEYS)?;
         Ok(table.get(pubkey)?.is_some())
     }
 
-    pub fn add_pubkey(&self, pubkey: &str) -> Result<(), RelayError> {
+    pub fn add_pubkey(&self, pubkey: &str) -> DbResult<()> {
         let tx = self.inner.begin_write()?;
-        {
-            let mut table = tx.open_table(ALLOWED_PUBKEYS)?;
-            table.insert(pubkey, ())?;
-        }
-        tx.commit()?;
-        Ok(())
+        tx.open_table(ALLOWED_PUBKEYS)?.insert(pubkey, ())?;
+        Ok(tx.commit()?)
     }
 
-    pub fn remove_pubkey(&self, pubkey: &str) -> Result<(), RelayError> {
+    pub fn remove_pubkey(&self, pubkey: &str) -> DbResult<()> {
         let tx = self.inner.begin_write()?;
-        {
-            let mut table = tx.open_table(ALLOWED_PUBKEYS)?;
-            table.remove(pubkey)?;
-        }
-        tx.commit()?;
-        Ok(())
+        tx.open_table(ALLOWED_PUBKEYS)?.remove(pubkey)?;
+        Ok(tx.commit()?)
     }
 
-    pub fn write_event_batch(
-        &self,
-        batch: &[(Arc<Event>, Vec<u8>)],
-    ) -> Result<Vec<bool>, RelayError> {
-        let tx = self.inner.begin_write()?;
-        let mut results = Vec::with_capacity(batch.len());
-        {
-            let mut events = tx.open_table(EVENTS)?;
-            let mut idx_kind = tx.open_table(IDX_KIND)?;
-            let mut idx_author = tx.open_table(IDX_AUTHOR)?;
-            let mut idx_tag = tx.open_table(IDX_TAG)?;
-
-            for (event, raw_json) in batch {
-                if events.get(event.id.as_str())?.is_some() {
-                    results.push(false);
-                    continue;
-                }
-
-                if is_replaceable(event.kind) {
-                    let start = (event.pubkey.as_str(), event.kind, 0u64, "");
-                    let end = (event.pubkey.as_str(), event.kind, u64::MAX, RANGE_END);
-                    let range = idx_author.range(start..=end)?;
-                    let mut dominated = false;
-                    for entry in range {
-                        let entry = entry?;
-                        let (_, _, ts, eid) = entry.0.value();
-                        if ts > event.created_at
-                            || (ts == event.created_at && eid <= event.id.as_str())
-                        {
-                            dominated = true;
-                            break;
-                        }
-                    }
-                    if dominated {
-                        results.push(false);
-                        continue;
-                    }
-                    delete_replaceable(
-                        &mut events,
-                        &mut idx_kind,
-                        &mut idx_author,
-                        &mut idx_tag,
-                        &event.pubkey,
-                        event.kind,
-                    )?;
-                }
-
-                events.insert(event.id.as_str(), raw_json.as_slice())?;
-                idx_kind.insert((event.kind, event.created_at, event.id.as_str()), ())?;
-                idx_author.insert(
-                    (
-                        event.pubkey.as_str(),
-                        event.kind,
-                        event.created_at,
-                        event.id.as_str(),
-                    ),
-                    (),
-                )?;
-                insert_tag_entries(&mut idx_tag, event)?;
-                results.push(true);
-            }
-        }
-        tx.commit()?;
-        Ok(results)
-    }
-
-    pub fn delete_events_by_ids(
-        &self,
-        pubkey: &str,
-        target_ids: &[String],
-    ) -> Result<Vec<String>, RelayError> {
-        let tx = self.inner.begin_write()?;
-        let mut deleted = Vec::new();
-        {
-            let mut events = tx.open_table(EVENTS)?;
-            let mut idx_kind = tx.open_table(IDX_KIND)?;
-            let mut idx_author = tx.open_table(IDX_AUTHOR)?;
-            let mut idx_tag = tx.open_table(IDX_TAG)?;
-
-            for target_id in target_ids {
-                let raw = match events.get(target_id.as_str())? {
-                    Some(v) => v.value().to_vec(),
-                    None => continue,
-                };
-                let event: Event = match serde_json::from_slice(&raw) {
-                    Ok(e) => e,
-                    Err(_) => continue,
-                };
-                if event.pubkey != pubkey {
-                    continue;
-                }
-                if event.kind == 5 {
-                    continue;
-                }
-                events.remove(target_id.as_str())?;
-                idx_kind.remove((event.kind, event.created_at, event.id.as_str()))?;
-                idx_author.remove((
-                    event.pubkey.as_str(),
-                    event.kind,
-                    event.created_at,
-                    event.id.as_str(),
-                ))?;
-                remove_tag_entries(&mut idx_tag, &event)?;
-                deleted.push(target_id.clone());
-            }
-        }
-        tx.commit()?;
-        Ok(deleted)
-    }
-
-    pub fn list_allowed_pubkeys(&self) -> Result<Vec<String>, RelayError> {
-        let tx = self.inner.begin_read()?;
-        let table = tx.open_table(ALLOWED_PUBKEYS)?;
+    pub fn list_allowed_pubkeys(&self) -> DbResult<Vec<String>> {
+        let table = self.inner.begin_read()?.open_table(ALLOWED_PUBKEYS)?;
         let mut pubkeys = Vec::new();
         for entry in table.iter()? {
-            let entry = entry?;
-            pubkeys.push(entry.0.value().to_string());
+            pubkeys.push(entry?.0.value().to_string());
         }
         Ok(pubkeys)
     }
 
-    pub fn list_unique_authors(&self) -> Result<Vec<String>, RelayError> {
-        let tx = self.inner.begin_read()?;
-        let table = tx.open_table(IDX_AUTHOR)?;
-        let mut authors = Vec::new();
-        let mut last: Option<String> = None;
+    pub fn list_unique_authors(&self) -> DbResult<Vec<String>> {
+        let table = self.inner.begin_read()?.open_table(IDX_AUTHOR)?;
+        let mut authors: Vec<String> = Vec::new();
         for entry in table.iter()? {
-            let entry = entry?;
-            let (pubkey, _, _, _) = entry.0.value();
-            match &last {
-                Some(prev) if prev == pubkey => {}
-                _ => {
-                    let owned = pubkey.to_string();
-                    last = Some(owned.clone());
-                    authors.push(owned);
-                }
+            let (key, _) = entry?;
+            let (pubkey, ..) = key.value();
+            if authors.last().is_none_or(|last| last != pubkey) {
+                authors.push(pubkey.to_string());
             }
         }
         Ok(authors)
     }
 
-    pub fn count_events_by_kind(&self) -> Result<Vec<(u32, u64)>, RelayError> {
-        let tx = self.inner.begin_read()?;
-        let table = tx.open_table(IDX_KIND)?;
+    pub fn count_events_by_kind(&self) -> DbResult<Vec<(u32, u64)>> {
+        let table = self.inner.begin_read()?.open_table(IDX_KIND)?;
         let mut counts: Vec<(u32, u64)> = Vec::new();
         for entry in table.iter()? {
-            let entry = entry?;
-            let (kind, _, _) = entry.0.value();
+            let (key, _) = entry?;
+            let (kind, ..) = key.value();
             match counts.last_mut() {
-                Some((k, c)) if *k == kind => *c += 1,
+                Some((last, count)) if *last == kind => *count += 1,
                 _ => counts.push((kind, 1)),
             }
         }
         Ok(counts)
     }
 
-    pub fn get_events_by_kind(&self, kind: u32) -> Result<Vec<Vec<u8>>, RelayError> {
+    pub fn get_events_by_kind(&self, kind: u32) -> DbResult<Vec<Vec<u8>>> {
         let tx = self.inner.begin_read()?;
-        let idx = tx.open_table(IDX_KIND)?;
-        let events_table = tx.open_table(EVENTS)?;
-        let start = (kind, 0u64, "");
-        let end = (kind, u64::MAX, RANGE_END);
+        let index = tx.open_table(IDX_KIND)?;
+        let events = tx.open_table(EVENTS)?;
         let mut results = Vec::new();
-        for entry in idx.range(start..=end)? {
-            let entry = entry?;
-            let (_, _, eid) = entry.0.value();
-            if let Some(val) = events_table.get(eid)? {
-                results.push(val.value().to_vec());
+        for entry in index.range((kind, 0, "")..=(kind, u64::MAX, ID_END))? {
+            let (key, _) = entry?;
+            if let Some(raw) = events.get(key.value().2)? {
+                results.push(raw.value().to_vec());
             }
         }
         Ok(results)
     }
 
+    pub fn write_event_batch(&self, batch: &[Arc<SerializedEvent>]) -> DbResult<Vec<WriteOutcome>> {
+        let tx = self.inner.begin_write()?;
+        let mut tables = EventTables::open(&tx)?;
+        let outcomes = batch
+            .iter()
+            .map(|event| tables.write(event))
+            .collect::<DbResult<_>>()?;
+        drop(tables);
+        tx.commit()?;
+        Ok(outcomes)
+    }
+
+    /// Returns the newest matches first, up to `max_limit` or the filter's own lower limit.
     pub fn query(
         &self,
         filter: &Filter,
         allowed_kinds: &[u32],
-        default_limit: u32,
-    ) -> Result<Vec<Vec<u8>>, RelayError> {
-        let tx = self.inner.begin_read()?;
-        let events_table = tx.open_table(EVENTS)?;
-        let mut results = Vec::new();
-        let mut seen = HashSet::new();
-        let limit = filter.limit.map_or(default_limit, |l| l.min(default_limit)) as usize;
-
-        if let Some(ref ids) = filter.ids {
-            for id in ids {
-                if results.len() >= limit {
-                    break;
-                }
-                if id.len() == 64 {
-                    if seen.insert(id.clone())
-                        && let Some(val) = events_table.get(id.as_str())?
-                    {
-                        push_if_matches(&mut results, filter, id, val.value(), true);
-                    }
-                } else {
-                    let upper = format!("{id}\x7f");
-                    let range = events_table.range(id.as_str()..upper.as_str())?;
-                    for entry in range {
-                        if results.len() >= limit {
-                            break;
-                        }
-                        let entry = entry?;
-                        let eid = entry.0.value();
-                        if seen.insert(eid.to_string()) {
-                            push_if_matches(&mut results, filter, eid, entry.1.value(), true);
-                        }
-                    }
-                }
-            }
-            return Ok(results);
+        max_limit: u32,
+        access: &ReadAccess,
+    ) -> DbResult<Vec<StoredEvent>> {
+        let limit = filter.limit.unwrap_or(max_limit).min(max_limit) as usize;
+        if filter.never_match || limit == 0 {
+            return Ok(Vec::new());
         }
 
         let since = filter.since.unwrap_or(0);
         let until = filter.until.unwrap_or(u64::MAX);
+        let tx = self.inner.begin_read()?;
+        let mut scan = Scan {
+            events: tx.open_table(EVENTS)?,
+            filter,
+            access,
+            limit,
+            seen: HashSet::new(),
+            found: Vec::new(),
+        };
 
-        // Tag-first query strategy: when filtering by tags without specific authors
-        if !filter.generic_tags.is_empty() && filter.authors.is_none() {
-            let idx_tag = tx.open_table(IDX_TAG)?;
-            if let Some((tag_name, tag_values)) = filter.generic_tags.iter().next() {
-                for tag_value in tag_values {
-                    if results.len() >= limit {
-                        break;
-                    }
-                    let start = (tag_name.as_str(), tag_value.as_str(), since, "");
-                    let end = (tag_name.as_str(), tag_value.as_str(), until, RANGE_END);
-                    let range = idx_tag.range(start..=end)?;
-                    for entry in range.rev() {
-                        if results.len() >= limit {
-                            break;
-                        }
-                        let entry = entry?;
-                        let (_, _, _, eid) = entry.0.value();
-                        if seen.insert(eid.to_string())
-                            && let Some(val) = events_table.get(eid)?
-                        {
-                            push_if_matches(&mut results, filter, eid, val.value(), true);
-                        }
-                    }
-                }
-                return Ok(results);
+        if let Some(ids) = &filter.ids {
+            for prefix in ids.iter().filter(|id| !id.is_empty()) {
+                let end = format!("{prefix}{ID_END}");
+                let range = tx.open_table(EVENTS)?.range(prefix.as_str()..=&end)?;
+                scan.collect(range.map(|e| e.map(|(k, _)| k.value().to_string())))?;
             }
+            return Ok(scan.found);
         }
 
-        if let Some(ref authors) = filter.authors
-            && authors.iter().all(|a| a.len() == 64)
+        if filter.authors.is_none()
+            && let Some((name, values)) = filter.generic_tags.iter().next()
         {
-            let idx_author = tx.open_table(IDX_AUTHOR)?;
-            let kinds = filter.kinds.as_deref().unwrap_or(allowed_kinds);
-            for author in authors {
-                for kind in kinds {
-                    if results.len() >= limit {
-                        break;
-                    }
-                    let start = (author.as_str(), *kind, since, "");
-                    let end = (author.as_str(), *kind, until, RANGE_END);
-                    let range = idx_author.range(start..=end)?;
-                    for entry in range.rev() {
-                        if results.len() >= limit {
-                            break;
-                        }
-                        let entry = entry?;
-                        let (_, _, _, eid) = entry.0.value();
-                        if seen.insert(eid.to_string())
-                            && let Some(val) = events_table.get(eid)?
-                        {
-                            let check = !filter.generic_tags.is_empty();
-                            push_if_matches(&mut results, filter, eid, val.value(), check);
-                        }
-                    }
-                }
+            let index = tx.open_table(IDX_TAG)?;
+            for value in values {
+                let (name, value) = (name.as_str(), value.as_str());
+                let range = index.range((name, value, since, "")..=(name, value, until, ID_END))?;
+                scan.collect(range.rev().map(|e| e.map(|(k, _)| k.value().3.to_string())))?;
             }
-            return Ok(results);
+            return Ok(scan.found);
         }
-
-        let needs_filter = !filter.generic_tags.is_empty() || filter.authors.is_some();
 
         let kinds = filter.kinds.as_deref().unwrap_or(allowed_kinds);
-        let idx_kind_table = tx.open_table(IDX_KIND)?;
+        let kinds = kinds.iter().copied().filter(|k| access.can_read_kind(*k));
+
+        if let Some(authors) = &filter.authors
+            && authors.iter().all(|a| a.len() == 64)
+        {
+            let index = tx.open_table(IDX_AUTHOR)?;
+            for author in authors.iter().map(String::as_str) {
+                for kind in kinds.clone() {
+                    let range =
+                        index.range((author, kind, since, "")..=(author, kind, until, ID_END))?;
+                    scan.collect(range.rev().map(|e| e.map(|(k, _)| k.value().3.to_string())))?;
+                }
+            }
+            return Ok(scan.found);
+        }
+
+        let index = tx.open_table(IDX_KIND)?;
         for kind in kinds {
-            if results.len() >= limit {
+            let range = index.range((kind, since, "")..=(kind, until, ID_END))?;
+            scan.collect(range.rev().map(|e| e.map(|(k, _)| k.value().2.to_string())))?;
+        }
+        Ok(scan.found)
+    }
+}
+
+struct Scan<'a> {
+    events: ReadOnlyTable<&'static str, &'static [u8]>,
+    filter: &'a Filter,
+    access: &'a ReadAccess<'a>,
+    limit: usize,
+    seen: HashSet<String>,
+    found: Vec<StoredEvent>,
+}
+
+impl Scan<'_> {
+    /// Merges up to `limit` matches from one index range, keeping the newest `limit` overall.
+    fn collect(&mut self, ids: impl Iterator<Item = Result<String, StorageError>>) -> DbResult<()> {
+        let mut taken = 0;
+        for id in ids {
+            let id = id?;
+            if !self.seen.insert(id.clone()) {
+                continue;
+            }
+            let Some(raw) = self.events.get(id.as_str())? else {
+                continue;
+            };
+            let Some(event) = parse_stored(&id, raw.value()) else {
+                continue;
+            };
+            if !self.filter.matches_event(&event) || !self.access.can_read(&event) {
+                continue;
+            }
+            self.found.push(StoredEvent {
+                id,
+                created_at: event.created_at,
+                raw: String::from_utf8_lossy(raw.value()).into_owned(),
+            });
+            taken += 1;
+            if taken == self.limit {
                 break;
             }
-            let start = (*kind, since, "");
-            let end = (*kind, until, RANGE_END);
-            let range = idx_kind_table.range(start..=end)?;
-            for entry in range.rev() {
-                if results.len() >= limit {
-                    break;
-                }
-                let entry = entry?;
-                let (_, _, eid) = entry.0.value();
-                if seen.insert(eid.to_string())
-                    && let Some(val) = events_table.get(eid)?
-                {
-                    push_if_matches(&mut results, filter, eid, val.value(), needs_filter);
+        }
+
+        self.found
+            .sort_by(|a, b| (b.created_at, &a.id).cmp(&(a.created_at, &b.id)));
+        self.found.truncate(self.limit);
+        Ok(())
+    }
+}
+
+struct EventTables<'tx> {
+    events: Table<'tx, &'static str, &'static [u8]>,
+    by_kind: Table<'tx, KindKey, ()>,
+    by_author: Table<'tx, AuthorKey, ()>,
+    by_tag: Table<'tx, TagKey, ()>,
+}
+
+impl<'tx> EventTables<'tx> {
+    fn open(tx: &'tx WriteTransaction) -> DbResult<Self> {
+        Ok(Self {
+            events: tx.open_table(EVENTS)?,
+            by_kind: tx.open_table(IDX_KIND)?,
+            by_author: tx.open_table(IDX_AUTHOR)?,
+            by_tag: tx.open_table(IDX_TAG)?,
+        })
+    }
+
+    fn build_missing_tag_index(&mut self) -> DbResult<()> {
+        if self.by_tag.first()?.is_some() {
+            return Ok(());
+        }
+        for entry in self.events.iter()? {
+            let (id, raw) = entry?;
+            if let Some(event) = parse_stored(id.value(), raw.value()) {
+                for key in tag_keys(&event) {
+                    self.by_tag.insert(key, ())?;
                 }
             }
         }
-        Ok(results)
+        Ok(())
     }
-}
 
-fn push_if_matches(
-    results: &mut Vec<Vec<u8>>,
-    filter: &Filter,
-    id: &str,
-    data: &[u8],
-    check: bool,
-) {
-    if !check {
-        results.push(data.to_vec());
-        return;
-    }
-    match serde_json::from_slice::<Event>(data) {
-        Ok(event) if filter.matches_event(&event) => results.push(data.to_vec()),
-        Ok(_) => {}
-        Err(e) => eprintln!("corrupt event in db (id={id}): {e}"),
-    }
-}
-
-fn insert_tag_entries(
-    idx_tag: &mut redb::Table<(&str, &str, u64, &str), ()>,
-    event: &Event,
-) -> Result<(), RelayError> {
-    for tag in &event.tags {
-        if is_indexable_tag(tag) {
-            idx_tag.insert(
-                (
-                    tag[0].as_str(),
-                    tag[1].as_str(),
-                    event.created_at,
-                    event.id.as_str(),
-                ),
-                (),
-            )?;
+    fn write(&mut self, serialized: &SerializedEvent) -> DbResult<WriteOutcome> {
+        let event = &serialized.event;
+        if self.events.get(event.id.as_str())?.is_some() {
+            return Ok(WriteOutcome::Duplicate);
         }
+        if self.is_deleted(event)? {
+            return Ok(WriteOutcome::Deleted);
+        }
+        if is_replaceable(event.kind) {
+            if self.has_newer_version(event)? {
+                return Ok(WriteOutcome::Duplicate);
+            }
+            self.remove_versions(&event.pubkey, event.kind, u64::MAX)?;
+        }
+
+        self.insert(serialized)?;
+        if event.kind == KIND_DELETION {
+            self.apply_deletion(event)?;
+        }
+        Ok(WriteOutcome::Stored)
     }
-    Ok(())
+
+    fn insert(&mut self, serialized: &SerializedEvent) -> DbResult<()> {
+        let event = &serialized.event;
+        self.events
+            .insert(event.id.as_str(), serialized.raw.as_bytes())?;
+        self.by_kind.insert(kind_key(event), ())?;
+        self.by_author.insert(author_key(event), ())?;
+        for key in tag_keys(event) {
+            self.by_tag.insert(key, ())?;
+        }
+        Ok(())
+    }
+
+    fn remove(&mut self, event: &Event) -> DbResult<()> {
+        self.events.remove(event.id.as_str())?;
+        self.by_kind.remove(kind_key(event))?;
+        self.by_author.remove(author_key(event))?;
+        for key in tag_keys(event) {
+            self.by_tag.remove(key)?;
+        }
+        Ok(())
+    }
+
+    fn load(&self, id: &str) -> DbResult<Option<Event>> {
+        let raw = self.events.get(id)?;
+        Ok(raw.and_then(|raw| parse_stored(id, raw.value())))
+    }
+
+    fn has_newer_version(&self, event: &Event) -> DbResult<bool> {
+        let (pubkey, kind) = (event.pubkey.as_str(), event.kind);
+        let from = (pubkey, kind, event.created_at, "");
+        for entry in self
+            .by_author
+            .range(from..=(pubkey, kind, u64::MAX, ID_END))?
+        {
+            let (key, _) = entry?;
+            let (_, _, created_at, id) = key.value();
+            if created_at > event.created_at || id < event.id.as_str() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn remove_versions(&mut self, pubkey: &str, kind: u32, until: u64) -> DbResult<()> {
+        let mut ids = Vec::new();
+        for entry in self
+            .by_author
+            .range((pubkey, kind, 0, "")..=(pubkey, kind, until, ID_END))?
+        {
+            ids.push(entry?.0.value().3.to_string());
+        }
+        for id in ids {
+            if let Some(event) = self.load(&id)? {
+                self.remove(&event)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_deletion(&mut self, deletion: &Event) -> DbResult<()> {
+        for id in deletion.tag_values("e") {
+            if let Some(target) = self.load(id)?
+                && target.pubkey == deletion.pubkey
+                && target.kind != KIND_DELETION
+            {
+                self.remove(&target)?;
+            }
+        }
+        for address in deletion.tag_values("a") {
+            if let Some((kind, _)) = address.split_once(':')
+                && let Ok(kind) = kind.parse()
+                && is_replaceable(kind)
+                && address == replaceable_address(kind, &deletion.pubkey)
+            {
+                self.remove_versions(&deletion.pubkey, kind, deletion.created_at)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn is_deleted(&self, event: &Event) -> DbResult<bool> {
+        if event.kind == KIND_DELETION {
+            return Ok(false);
+        }
+        if self.has_deletion(&event.pubkey, "e", &event.id, 0)? {
+            return Ok(true);
+        }
+        if !is_replaceable(event.kind) {
+            return Ok(false);
+        }
+        let address = replaceable_address(event.kind, &event.pubkey);
+        self.has_deletion(&event.pubkey, "a", &address, event.created_at)
+    }
+
+    fn has_deletion(&self, pubkey: &str, tag: &str, value: &str, since: u64) -> DbResult<bool> {
+        for entry in self
+            .by_tag
+            .range((tag, value, since, "")..=(tag, value, u64::MAX, ID_END))?
+        {
+            let (key, _) = entry?;
+            let (_, _, created_at, id) = key.value();
+            let deletion = (pubkey, KIND_DELETION, created_at, id);
+            if self.by_author.get(deletion)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
-fn remove_tag_entries(
-    idx_tag: &mut redb::Table<(&str, &str, u64, &str), ()>,
-    event: &Event,
-) -> Result<(), RelayError> {
-    for tag in &event.tags {
-        if is_indexable_tag(tag) {
-            idx_tag.remove((
+fn parse_stored(id: &str, raw: &[u8]) -> Option<Event> {
+    serde_json::from_slice(raw)
+        .inspect_err(|e| eprintln!("corrupt event in db (id={id}): {e}"))
+        .ok()
+}
+
+fn replaceable_address(kind: u32, pubkey: &str) -> String {
+    format!("{kind}:{pubkey}:")
+}
+
+fn kind_key(event: &Event) -> (u32, u64, &str) {
+    (event.kind, event.created_at, &event.id)
+}
+
+fn author_key(event: &Event) -> (&str, u32, u64, &str) {
+    (&event.pubkey, event.kind, event.created_at, &event.id)
+}
+
+fn tag_keys(event: &Event) -> impl Iterator<Item = (&str, &str, u64, &str)> {
+    event
+        .tags
+        .iter()
+        .filter(|tag| is_indexable_tag(tag))
+        .map(|tag| {
+            (
                 tag[0].as_str(),
                 tag[1].as_str(),
                 event.created_at,
                 event.id.as_str(),
-            ))?;
-        }
-    }
-    Ok(())
-}
-
-fn delete_replaceable(
-    events: &mut redb::Table<&str, &[u8]>,
-    idx_kind: &mut redb::Table<(u32, u64, &str), ()>,
-    idx_author: &mut redb::Table<(&str, u32, u64, &str), ()>,
-    idx_tag: &mut redb::Table<(&str, &str, u64, &str), ()>,
-    pubkey: &str,
-    kind: u32,
-) -> Result<(), RelayError> {
-    let start = (pubkey, kind, 0u64, "");
-    let end = (pubkey, kind, u64::MAX, RANGE_END);
-    let mut to_delete = Vec::new();
-
-    let range = idx_author.range(start..=end)?;
-    for entry in range {
-        let entry = entry?;
-        let (pk, k, ts, eid) = entry.0.value();
-        to_delete.push((pk.to_string(), k, ts, eid.to_string()));
-    }
-
-    for (pk, k, ts, eid) in &to_delete {
-        if let Some(val) = events.get(eid.as_str())? {
-            let data = val.value().to_vec();
-            if let Ok(old_event) = serde_json::from_slice::<Event>(&data) {
-                remove_tag_entries(idx_tag, &old_event)?;
-            }
-        }
-        events.remove(eid.as_str())?;
-        idx_kind.remove((*k, *ts, eid.as_str()))?;
-        idx_author.remove((pk.as_str(), *k, *ts, eid.as_str()))?;
-    }
-    Ok(())
+            )
+        })
 }

@@ -1,5 +1,3 @@
-//! Token buckets: up to `burst` actions at once, refilling at a steady rate.
-
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Mutex;
@@ -67,6 +65,38 @@ impl Bucket {
     fn is_full(&self, rate: &Rate, now: Instant) -> bool {
         let missing = rate.burst - self.tokens;
         now.saturating_duration_since(self.last) >= rate.per_token.mul_f64(missing.max(0.0))
+    }
+}
+
+/// Counts strikes in a window that opens at the first strike.
+#[derive(Clone, Copy, Debug)]
+pub struct StrikeWindow {
+    count: u32,
+    first: Instant,
+}
+
+impl StrikeWindow {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            count: 0,
+            first: now,
+        }
+    }
+
+    pub fn count(&self) -> u32 {
+        self.count
+    }
+
+    pub fn strike(&mut self, window: Duration, now: Instant) -> u32 {
+        if self.count == 0 || self.is_expired(window, now) {
+            *self = Self::new(now);
+        }
+        self.count += 1;
+        self.count
+    }
+
+    pub fn is_expired(&self, window: Duration, now: Instant) -> bool {
+        now.duration_since(self.first) > window
     }
 }
 
@@ -139,7 +169,6 @@ mod tests {
         assert!(bucket.take(&rate, t0 + SEC).is_ok());
         assert!(bucket.take(&rate, t0 + SEC).is_err());
 
-        // Refill stops at the burst size.
         let later = t0 + SEC * 100;
         for _ in 0..3 {
             assert!(bucket.take(&rate, later).is_ok());
@@ -159,6 +188,16 @@ mod tests {
             }
             assert_eq!(limiter.len(), 0);
         }
+    }
+
+    #[test]
+    fn strike_window_opens_at_first_strike() {
+        let t0 = Instant::now();
+        let mut strikes = StrikeWindow::new(t0);
+        let first = t0 + SEC * 60;
+        assert_eq!(strikes.strike(SEC * 10, first), 1);
+        assert_eq!(strikes.strike(SEC * 10, first + SEC * 10), 2);
+        assert_eq!(strikes.strike(SEC * 10, first + SEC * 11), 1);
     }
 
     #[test]

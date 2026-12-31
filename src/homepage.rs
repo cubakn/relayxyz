@@ -1,12 +1,13 @@
 use bech32::{Bech32, Hrp};
 
 use crate::config::Config;
+use crate::nip11::SUPPORTED_NIPS;
 
 const NIP_BASE: &str = "https://github.com/nostr-protocol/nips/blob/master/";
 
 pub fn homepage_html(config: &Config) -> String {
-    let name = html_escape(&config.name);
-    let description = html_escape(&config.description);
+    let name = escape_markup(&config.name);
+    let description = escape_markup(&config.description);
     let version = env!("CARGO_PKG_VERSION");
 
     let auth_text = if config.require_auth { "yes" } else { "no" };
@@ -17,10 +18,10 @@ pub fn homepage_html(config: &Config) -> String {
         let display = if let Some(npub) = resolve_nip05(contact) {
             format!(
                 r#"<a href="https://damus.io/{npub}">{}</a>"#,
-                html_escape(contact),
+                escape_markup(contact),
             )
         } else {
-            html_escape(contact)
+            escape_markup(contact)
         };
         contact_html.push_str(&format!(
             r#"<hr><div class="section"><div class="label">Contact</div><p class="meta">{display}</p></div>"#,
@@ -29,7 +30,7 @@ pub fn homepage_html(config: &Config) -> String {
     if !config.pubkey.is_empty() {
         let display = match hex_to_npub(&config.pubkey) {
             Some(npub) => format!(r#"<a href="https://damus.io/{npub}">{npub}</a>"#),
-            None => html_escape(&config.pubkey),
+            None => escape_markup(&config.pubkey),
         };
         contact_html.push_str(&format!(
             r#"<div class="section"><div class="label">Operator</div><p class="pubkey">{display}</p></div>"#,
@@ -46,24 +47,6 @@ pub fn homepage_html(config: &Config) -> String {
         .map(|base| format!("{base}/public/og"))
         .unwrap_or_else(|| "/public/og".into());
 
-    let og_tags = format!(
-        concat!(
-            r#"<meta property="og:type" content="website">"#,
-            r#"<meta property="og:title" content="{name}">"#,
-            r#"<meta property="og:description" content="{desc}">"#,
-            r#"<meta property="og:image" content="{img}">"#,
-            r#"<meta property="og:image:width" content="1200">"#,
-            r#"<meta property="og:image:height" content="630">"#,
-            r#"<meta name="twitter:card" content="summary_large_image">"#,
-            r#"<meta name="twitter:title" content="{name}">"#,
-            r#"<meta name="twitter:description" content="{desc}">"#,
-            r#"<meta name="twitter:image" content="{img}">"#,
-        ),
-        name = name,
-        desc = description,
-        img = og_image_url,
-    );
-
     format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -71,7 +54,16 @@ pub fn homepage_html(config: &Config) -> String {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{name}</title>
-{og_tags}
+<meta property="og:type" content="website">
+<meta property="og:title" content="{name}">
+<meta property="og:description" content="{description}">
+<meta property="og:image" content="{og_image_url}">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="{name}">
+<meta name="twitter:description" content="{description}">
+<meta name="twitter:image" content="{og_image_url}">
 <style>
 @font-face{{font-family:'Geist Mono';src:url('/public/font')format('truetype');font-display:swap}}
 *{{margin:0;padding:0;box-sizing:border-box}}
@@ -105,16 +97,7 @@ hr{{border:none;border-top:1px solid rgba(250,250,250,.08);margin:1.5rem 0}}
 <div class="section">
 <div class="label">Supported NIPs</div>
 <div class="nips">
-<a class="nip" href="{nip}01.md"><b>01</b> protocol</a>
-<a class="nip" href="{nip}02.md"><b>02</b> follows</a>
-<a class="nip" href="{nip}04.md"><b>04</b> DMs</a>
-<a class="nip" href="{nip}09.md"><b>09</b> delete</a>
-<a class="nip" href="{nip}11.md"><b>11</b> info</a>
-<a class="nip" href="{nip}22.md"><b>22</b> comment</a>
-<a class="nip" href="{nip}25.md"><b>25</b> react</a>
-<a class="nip" href="{nip}42.md"><b>42</b> auth</a>
-<a class="nip" href="{nip}70.md"><b>70</b> protect</a>
-</div>
+{nips}</div>
 </div>
 <hr>
 <div class="section">
@@ -132,18 +115,23 @@ default query limit <b>{query_limit}</b><br>
 </main>
 </body>
 </html>"#,
-        name = name,
-        og_tags = og_tags,
-        description = description,
-        nip = NIP_BASE,
+        nips = nip_links(),
         max_msg = config.max_message_length,
         max_subs = config.max_subscriptions,
         query_limit = config.default_query_limit,
         rate_limits = rate_limit_lines(config),
-        auth_text = auth_text,
-        contact_html = contact_html,
-        version = version,
     )
+}
+
+fn nip_links() -> String {
+    SUPPORTED_NIPS
+        .iter()
+        .map(|(number, label)| {
+            format!(
+                "<a class=\"nip\" href=\"{NIP_BASE}{number:02}.md\"><b>{number:02}</b> {label}</a>\n"
+            )
+        })
+        .collect()
 }
 
 fn rate_limit_lines(config: &Config) -> String {
@@ -208,7 +196,7 @@ fn hex_to_npub(hex_pubkey: &str) -> Option<String> {
     bech32::encode::<Bech32>(hrp, &bytes).ok()
 }
 
-fn html_escape(s: &str) -> String {
+pub fn escape_markup(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")

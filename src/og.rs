@@ -1,19 +1,9 @@
 use crate::config::Config;
+use crate::homepage::escape_markup;
+use crate::nip11::SUPPORTED_NIPS;
 
 const WIDTH: u32 = 1200;
 const HEIGHT: u32 = 630;
-
-const NIP_LABELS: &[(u32, &str)] = &[
-    (1, "protocol"),
-    (2, "follows"),
-    (4, "DMs"),
-    (9, "delete"),
-    (11, "info"),
-    (22, "comment"),
-    (25, "react"),
-    (42, "auth"),
-    (70, "protect"),
-];
 
 pub fn generate(config: &Config) -> Vec<u8> {
     let svg = build_svg(config);
@@ -21,30 +11,29 @@ pub fn generate(config: &Config) -> Vec<u8> {
 }
 
 fn build_svg(config: &Config) -> String {
-    let name = svg_escape(&config.name);
-    let description = svg_escape(&config.description);
+    let name = escape_markup(&config.name);
+    let description = escape_markup(&config.description);
 
-    let x = 120.0_f64;
-    let content_w = 600.0_f64;
+    let x = 120.0;
+    let content_w = 600.0;
     let font = "Geist Mono, monospace";
 
-    let pill_font = 18.0_f64;
-    let char_w = 10.5_f64;
-    let pill_px = 12.0_f64;
-    let pill_py = 8.0_f64;
+    let pill_font = 18.0;
+    let char_w = 10.5;
+    let pill_px = 12.0;
+    let pill_py = 8.0;
     let pill_h = pill_font + 2.0 * pill_py;
-    let gap_x = 9.0_f64;
-    let gap_y = 10.0_f64;
-    let pills_y = 355.0_f64;
+    let gap_x = 9.0;
+    let gap_y = 10.0;
+    let pills_y = 355.0;
 
     let mut pills = String::new();
-    let mut cx = 0.0_f64;
-    let mut cy = 0.0_f64;
+    let mut cx = 0.0;
+    let mut cy = 0.0;
 
-    for &(num, label) in NIP_LABELS {
-        let text_len = format!("{:02} {}", num, label).len();
-        let text_w = text_len as f64 * char_w;
-        let pill_w = text_w + 2.0 * pill_px;
+    for (number, label) in SUPPORTED_NIPS {
+        let text_len = format!("{number:02} {label}").len();
+        let pill_w = text_len as f64 * char_w + 2.0 * pill_px;
 
         if cx > 0.0 && cx + pill_w > content_w {
             cx = 0.0;
@@ -53,38 +42,19 @@ fn build_svg(config: &Config) -> String {
 
         let px = x + cx;
         let py = pills_y + cy;
-        let tx = px + pill_px;
-        let ty = py + pill_py + pill_font * 0.78;
-        let num_str = format!("{:02}", num);
-        let lx = tx + 3.0 * char_w;
+        let number_x = px + pill_px;
+        let label_x = number_x + 3.0 * char_w;
+        let text_y = py + pill_py + pill_font * 0.78;
 
         pills.push_str(&format!(
-            r##"<rect x="{px}" y="{py}" width="{pw}" height="{ph}" rx="4" fill="none" stroke="#fafafa" stroke-opacity="0.12" stroke-width="1"/><text x="{tx}" y="{ty}" font-family="{f}" font-size="{fs}" fill="#f7931a">{n}</text><text x="{lx}" y="{ty}" font-family="{f}" font-size="{fs}" fill="#fafafa">{l}</text>"##,
-            px = px,
-            py = py,
-            pw = pill_w,
-            ph = pill_h,
-            tx = tx,
-            ty = ty,
-            lx = lx,
-            f = font,
-            fs = pill_font,
-            n = num_str,
-            l = label,
+            r##"<rect x="{px}" y="{py}" width="{pill_w}" height="{pill_h}" rx="4" fill="none" stroke="#fafafa" stroke-opacity="0.12" stroke-width="1"/><text x="{number_x}" y="{text_y}" font-family="{font}" font-size="{pill_font}" fill="#f7931a">{number:02}</text><text x="{label_x}" y="{text_y}" font-family="{font}" font-size="{pill_font}" fill="#fafafa">{label}</text>"##,
         ));
 
         cx += pill_w + gap_x;
     }
 
     format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><rect width="{w}" height="{h}" fill="#0a0a0a"/><text x="{x}" y="205" font-family="{f}" font-size="52" font-weight="700" fill="#fafafa">{name}</text><text x="{x}" y="250" font-family="{f}" font-size="24" fill="#fafafa" fill-opacity="0.5">{desc}</text><text x="{x}" y="330" font-family="{f}" font-size="14" fill="#fafafa" fill-opacity="0.35" letter-spacing="1.4">SUPPORTED NIPS</text>{pills}</svg>"##,
-        w = WIDTH,
-        h = HEIGHT,
-        x = x,
-        f = font,
-        name = name,
-        desc = description,
-        pills = pills,
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{WIDTH}" height="{HEIGHT}"><rect width="{WIDTH}" height="{HEIGHT}" fill="#0a0a0a"/><text x="{x}" y="205" font-family="{font}" font-size="52" font-weight="700" fill="#fafafa">{name}</text><text x="{x}" y="250" font-family="{font}" font-size="24" fill="#fafafa" fill-opacity="0.5">{description}</text><text x="{x}" y="330" font-family="{font}" font-size="14" fill="#fafafa" fill-opacity="0.35" letter-spacing="1.4">SUPPORTED NIPS</text>{pills}</svg>"##,
     )
 }
 
@@ -120,11 +90,4 @@ fn rasterize(svg: &str) -> Vec<u8> {
     );
 
     pixmap.encode_png().expect("OG PNG encode failed")
-}
-
-fn svg_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
 }
